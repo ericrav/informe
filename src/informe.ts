@@ -76,6 +76,8 @@ export interface SetValuesOptions {
  */
 export interface InformeLine {
   id: string;
+  /** A fractional index: sorting by it gives the lines in order. */
+  order: string;
   key: string;
   /** Undefined when the text can't be read, or is blank for its type. */
   value: InformeFieldValue | undefined;
@@ -91,6 +93,8 @@ export interface InformeLineInput {
   value?: InformeFieldValue;
   text?: string;
   disabled?: boolean;
+  /** Kept when every line has one and they are in order. */
+  order?: string;
 }
 
 /** The text that a stored value became. While the text is the same, so is the value. */
@@ -633,6 +637,7 @@ export class Informe<
 
       return [{
         id: entry.id,
+        order: entry.order,
         key: entry.key,
         value: parsed?.value,
         text: entry.value,
@@ -655,11 +660,12 @@ export class Informe<
     }
 
     this.entryList = this.stamper.stampEntries(
-      lines.map(({ id, key, value, text, disabled }): Entry => {
+      lines.map(({ id, key, value, text, disabled, order }): Entry => {
         const written = value === undefined ? text ?? '' : this.format(key, value);
 
         return {
           id,
+          order,
           key,
           value: written,
           ...(written === '' && (value !== undefined || text !== undefined)
