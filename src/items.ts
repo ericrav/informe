@@ -21,6 +21,8 @@ export interface ItemsInputOptions extends WidgetInputOptions {
   default?: Array<Record<string, InformeFieldValue>>;
   /** What one item is called, as in "Add item". */
   itemLabel?: string;
+  /** `false` makes blank JSON text an error. */
+  nullable?: boolean;
 }
 
 type Item = Record<string, InformeFieldValue>;
@@ -50,7 +52,7 @@ export function inputFor(value: unknown, options: InputForOptions = {}): InputDe
   }
 
   if (Array.isArray(value) && value.every(isItem)) {
-    return items({ ...options, required: true });
+    return items({ ...options, nullable: false });
   }
 
   return value === null || value === undefined
@@ -58,7 +60,7 @@ export function inputFor(value: unknown, options: InputForOptions = {}): InputDe
     : input({
         ...options,
         type: 'json',
-        required: true,
+        nullable: false,
         shape: Array.isArray(value) ? 'array' : 'object',
       });
 }

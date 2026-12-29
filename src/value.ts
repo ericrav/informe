@@ -191,7 +191,7 @@ function parseJson(trimmed: string, descriptor: SchemaDescriptor): ParsedValue {
   if (!trimmed) {
     return {
       value: undefined,
-      error: descriptor.required ? 'Enter JSON, such as []' : undefined,
+      error: descriptor.required || descriptor.nullable === false ? 'Enter JSON, such as []' : undefined,
     };
   }
 

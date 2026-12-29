@@ -139,6 +139,14 @@ test('a value past its limits keeps its value and has an error', () => {
   expect(parseValue('120', {type: 'number', max: 99})).toEqual({value: 120, error: 'Must be 99 or less'})
 })
 
+test('inputFor lets no list or object go blank, and requires none', () => {
+  for (const value of [[], [{a: 1}], [1], {a: 1}]) {
+    const field = inputFor(value)
+    expect(field.required).toBeUndefined()
+    expect(parseValue('', field).error).toEqual(expect.any(String))
+  }
+})
+
 test('blank text is null only for a nullable field', () => {
   expect(parseValue('', {type: 'json', required: true}).error).toEqual(expect.any(String))
   expect(parseValue('', {type: 'number', nullable: true})).toEqual({value: null})

@@ -97,7 +97,7 @@ export interface SchemaDescriptor {
   /** A quiet note after the value, for something people should know while they edit. */
   note?: string;
   options?: InputOptionList;
-  /** Blank text is null. */
+  /** Blank text is null. For `json`, `false` makes blank text an error. */
   nullable?: boolean;
   /** Enter and paste keep line breaks. */
   multiline?: boolean;

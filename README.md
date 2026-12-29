@@ -121,7 +121,8 @@ An entry holds text, and its field's `type` says how to read it.
 | `any`              | Whatever the text looks like: blank is null, then a number, then JSON, else text. Quotes keep `"42"` as text |
 
 Blank text is `undefined` for a number, boolean, or JSON field. With
-`nullable: true`, blank text is `null` for any type.
+`nullable: true`, blank text is `null` for any type. With `nullable: false`, blank
+text in a JSON field is an error.
 
 Text that can't be read, or that breaks a rule such as `max`, stays in the
 editor with a message under it. `informe.errors()` lists each one as
