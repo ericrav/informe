@@ -3807,6 +3807,7 @@ export class EntryEditor extends EventTarget {
   private readonly lockKeys: boolean;
   private ariaLabel: string | undefined;
   private pointerIsDown = false;
+  private lastInput = '';
   private gutterContent = new Map<string, HTMLElement>();
   private entryGutterSlots = new Map<string, EntryGutterSlotBinding>();
   private lastSelectionSignature: string | null = null;
@@ -3874,7 +3875,8 @@ export class EntryEditor extends EventTarget {
             transaction.getMeta(replaceEntriesKey) === true ||
             hasSameKeys(state.doc, transaction.doc),
           props: {
-            handleTextInput: (editorView) => this.isTextLocked(editorView.state),
+            handleTextInput: (editorView, _from, _to, text) =>
+              this.handleTextInput(editorView.state, text),
             handlePaste: (editorView, event) => this.handlePaste(editorView, event),
             handleTripleClick: (editorView, position) => this.selectClicked(editorView, position),
             transformPasted: unstampSlice,
@@ -4246,7 +4248,7 @@ export class EntryEditor extends EventTarget {
     const entry = entryAt(state.selection.$from);
 
     if (!entry) {
-      return false;
+      return this.lockKeys;
     }
 
     return (
@@ -4369,23 +4371,38 @@ export class EntryEditor extends EventTarget {
       : joinWithNextEntry(state, dispatch);
   }
 
-  /** Select all takes the value first, then every entry. */
+  /** A locked entry is a field of its own, so select all stays in it. */
   private selectValue(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
-    const { selection } = state;
-    const entry = entryAt(selection.$from);
+    const { $from } = state.selection;
 
-    if (!entry?.parts.locked || spansEntries(selection)) {
+    if (!entryAt($from)?.parts.locked) {
       return false;
     }
 
-    const value = valueSelection(state.doc, selection.$from.before());
+    const value = valueSelection(state.doc, $from.before());
 
-    if (!value || value.eq(selection)) {
-      return false;
+    if (value) {
+      dispatch?.(state.tr.setSelection(value));
     }
 
-    dispatch?.(state.tr.setSelection(value));
     return true;
+  }
+
+  private handleTextInput(state: EditorState, text: string): boolean {
+    if (this.isTextLocked(state)) {
+      return true;
+    }
+
+    // People type "key: value". The editor already shows that space, so it isn't part of the value.
+    const isSpaceAfterSeparator = text === ' ' && this.lastInput === ':';
+    this.lastInput = text;
+    const entry = entryAt(state.selection.$from);
+
+    return (
+      isSpaceAfterSeparator &&
+      entry?.parts.value === '' &&
+      state.selection.$from.parentOffset === entry.parts.valueStart
+    );
   }
 
   private toggleEntry(state: EditorState, dispatch?: EditorView['dispatch']): boolean {

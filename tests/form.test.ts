@@ -1,4 +1,4 @@
-import {TextSelection} from 'prosemirror-state'
+import {AllSelection, TextSelection} from 'prosemirror-state'
 import type {EditorView} from 'prosemirror-view'
 import {afterEach, beforeAll, expect, test, vi} from 'vitest'
 import {
@@ -140,6 +140,7 @@ test('a value past its limits keeps its value and has an error', () => {
 })
 
 test('blank text is null only for a nullable field', () => {
+  expect(parseValue('', {type: 'json', required: true}).error).toEqual(expect.any(String))
   expect(parseValue('', {type: 'number', nullable: true})).toEqual({value: null})
   expect(parseValue('', {type: 'number'})).toEqual({value: undefined})
 })
@@ -466,4 +467,22 @@ test('a color or date widget has a control that Tab reaches', () => {
   const {container} = mountForm({tint: color({label: 'Tint', default: '#aabbcc'}), day: date({label: 'Day'})})
   expect(container.querySelector<HTMLInputElement>('input[type=color]')!.tabIndex).toBe(0)
   expect(container.querySelector('button[aria-label="Choose date: Day"]')).not.toBeNull()
+})
+
+test('the space people type after a new separator is not part of the value', () => {
+  const view = mountFree([{key: '', value: ''}])
+  placeCaret(view, 0)
+  for (const character of 'name: Bob') type(view, character)
+  expect(view.entries()).toEqual(['name|Bob'])
+})
+
+test('select all stays in a locked entry, and typing over all entries does nothing', () => {
+  const {view, values} = mountForm({a: 'one', b: ''})
+  placeCaret(view, 1)
+  expect(press(view, 'a', {ctrlKey: true}).defaultPrevented).toBe(true)
+  type(view, 'x')
+  expect(values()).toEqual({a: 'one', b: 'x'})
+  view.dispatch(view.state.tr.setSelection(new AllSelection(view.state.doc)))
+  type(view, 'y')
+  expect(values()).toEqual({a: 'one', b: 'x'})
 })

@@ -50,7 +50,7 @@ export function inputFor(value: unknown, options: InputForOptions = {}): InputDe
   }
 
   if (Array.isArray(value) && value.every(isItem)) {
-    return items(options);
+    return items({ ...options, required: true });
   }
 
   return value === null || value === undefined
@@ -58,6 +58,7 @@ export function inputFor(value: unknown, options: InputForOptions = {}): InputDe
     : input({
         ...options,
         type: 'json',
+        required: true,
         shape: Array.isArray(value) ? 'array' : 'object',
       });
 }

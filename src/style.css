@@ -56,7 +56,7 @@
   word-wrap: break-word;
 }
 
-.informe-entry-editor:has(.ProseMirror:focus) {
+.informe-entry-editor:has(> .ProseMirror:focus) {
   box-shadow: var(--informe-focus-ring);
 }
 
@@ -584,6 +584,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.informe-entry--locked .informe-entry-widget {
+  margin-right: 6px;
 }
 
 .informe-entry--locked > .informe-entry-content {

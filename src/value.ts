@@ -189,7 +189,10 @@ function parseBoolean(trimmed: string): ParsedValue {
 
 function parseJson(trimmed: string, descriptor: SchemaDescriptor): ParsedValue {
   if (!trimmed) {
-    return { value: undefined };
+    return {
+      value: undefined,
+      error: descriptor.required ? 'Enter JSON, such as []' : undefined,
+    };
   }
 
   let value: InformeFieldValue;
