@@ -1,5 +1,4 @@
 import type { InformeFieldValue, RawEntry } from './input';
-import { valuesEqual } from './value';
 
 export type ChangeRecord =
   | { type: 'add'; newEntry: RawEntry }
@@ -58,7 +57,7 @@ export function resolvedViewDiffers(
       return true;
     }
 
-    if (!valuesEqual(previousView[key], nextView[key])) {
+    if (previousView[key] !== nextView[key]) {
       return true;
     }
   }

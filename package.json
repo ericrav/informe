@@ -35,7 +35,6 @@
     "test": "vitest",
     "typecheck": "tsc --noEmit",
     "release": "bumpp",
-    "prepare": "tsdown",
     "prepublishOnly": "pnpm run build"
   },
   "devDependencies": {

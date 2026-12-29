@@ -1,5 +1,3 @@
-import { formatValue } from './value';
-
 export interface Entry {
   id?: string;
   key: string;
@@ -16,58 +14,15 @@ export interface RawEntry extends Entry {
 
 export type IdGenerator = () => string;
 
-/**
- * `any` reads the type from the text: blank is null, then a number, then JSON,
- * else text. `json` holds arrays, objects, and nested values.
- */
-export type InformeInputType =
-  | 'string'
-  | 'number'
-  | 'boolean'
-  | 'color'
-  | 'date'
-  | 'datetime'
-  | 'json'
-  | 'any';
-export type InformeFieldValue =
-  | string
-  | number
-  | boolean
-  | null
-  | InformeFieldValue[]
-  | { [key: string]: InformeFieldValue };
+export type InformeInputType = 'string' | 'number' | 'color' | 'date' | 'datetime';
+export type InformeFieldValue = string | number;
 
 export type WidgetCleanup = () => void;
-
-export interface WidgetState {
-  /** The typed value, or undefined when the text is blank or can't be read. */
-  value: InformeFieldValue | undefined;
-  /** Why the value is not acceptable. The editor shows it under the entry. */
-  error?: string;
-  readOnly: boolean;
-}
-
-export type WidgetUpdateCallback = (
-  text: string,
-  state: WidgetState,
-) => WidgetCleanup | void;
-
-export interface WidgetSetOptions {
-  /** Undo quick changes together, for a drag or for typing. Without it, each call is its own undo step. */
-  group?: boolean;
-}
+export type WidgetUpdateCallback = (value: string) => WidgetCleanup | void;
 
 export interface InputWidgetContext {
   descriptor: SchemaDescriptor;
-  /** The entry's label, else its key. Use it to name the widget's controls. */
-  label: string;
-  /** Write a value. Does nothing while read-only. */
-  setValue(newValue: InformeFieldValue, options?: WidgetSetOptions): void;
-  /** Write the raw text, for a widget that lets people type. */
-  setText(text: string): void;
-  /** Report a problem that the text alone doesn't show. Null clears it. */
-  setError(message: string | null): void;
-  /** Runs once at the start, then each time the text, error, or read-only state changes. */
+  setValue(newValue: string): void;
   onUpdate(callback: WidgetUpdateCallback): void;
   onDestroy(callback: WidgetCleanup): void;
 }
@@ -95,15 +50,7 @@ export interface SchemaDescriptor {
   default?: unknown;
   placeholder?: string;
   options?: InputOptionList;
-  /** Blank text is null. */
-  nullable?: boolean;
-  /** Enter and paste keep line breaks. */
-  multiline?: boolean;
-  /** For `json`, what the outermost value must be. */
-  shape?: 'array' | 'object';
   widget?: InputWidget;
-  /** `before` (the default) sits next to the text. `replace` takes the text's place. */
-  widgetDisplay?: 'before' | 'replace';
   [key: string]: unknown;
 }
 
@@ -114,7 +61,7 @@ const inputDescriptorKey = '__informeInput';
 export interface InputOptions<
   TValue extends InformeFieldValue = InformeFieldValue,
 > extends SchemaDescriptor {
-  type?: 'string' | 'number' | 'boolean' | 'json' | 'any';
+  type?: 'string' | 'number';
   default?: TValue;
   options?: InputOptionList;
 }
@@ -133,9 +80,7 @@ type WidenFieldValue<TValue> = TValue extends number
   ? number
   : TValue extends string
     ? string
-    : TValue extends boolean
-      ? boolean
-      : InformeFieldValue;
+    : InformeFieldValue;
 
 type ExtractOptionValue<T> = T extends string
   ? T
@@ -153,11 +98,7 @@ type InferInputOptionsValue<TOptions extends InputOptions> = TOptions extends {
   type: 'number';
 }
   ? number
-  : TOptions extends { type: 'boolean' }
-    ? boolean
-    : TOptions extends { type: 'json' | 'any' }
-      ? InformeFieldValue
-      : TOptions extends { readonly options: readonly unknown[] }
+  : TOptions extends { readonly options: readonly unknown[] }
     ? InferOptionsValue<TOptions>
     : TOptions extends { default: infer TValue extends InformeFieldValue }
       ? WidenFieldValue<TValue>
@@ -165,9 +106,13 @@ type InferInputOptionsValue<TOptions extends InputOptions> = TOptions extends {
 
 type InferInputValue<TDescriptor> =
   TDescriptor extends InputDescriptor<infer TValue> ? TValue : never;
-type InferFieldValue<TField> = TField extends InputDescriptor
-  ? InferInputValue<TField>
-  : WidenFieldValue<TField>;
+type InferFieldValue<TField> = TField extends number
+  ? number
+  : TField extends string
+    ? string
+    : TField extends InputDescriptor
+      ? InferInputValue<TField>
+      : InformeFieldValue;
 
 export type InformeValue<TFields extends InformeFieldMap> = {
   [Key in keyof TFields]: InferFieldValue<TFields[Key]> | undefined;
@@ -246,15 +191,7 @@ function inferInputType(value: unknown): InformeInputType | undefined {
     return 'string';
   }
 
-  if (typeof value === 'boolean') {
-    return 'boolean';
-  }
-
-  if (value === null) {
-    return 'any';
-  }
-
-  return typeof value === 'object' ? 'json' : undefined;
+  return undefined;
 }
 
 function normalizeFieldDescriptor(
@@ -287,5 +224,7 @@ function shouldCreateInitialEntry(
 }
 
 function serializeInitialValue(descriptor: SchemaDescriptor): string {
-  return formatValue(descriptor.default, descriptor);
+  return hasOwnDefault(descriptor) && descriptor.default != null
+    ? String(descriptor.default)
+    : '';
 }

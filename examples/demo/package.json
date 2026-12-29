@@ -8,13 +8,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "informe": "workspace:*",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "informe": "workspace:*"
   },
   "devDependencies": {
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
     "typescript": "^6.0.3",
     "vite": "^8.0.10"
   }
