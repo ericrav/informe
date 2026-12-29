@@ -364,7 +364,11 @@ class CommitOptionPreviewStep extends Step {
   }
 }
 
-Step.jsonID('informeCommitOptionPreview', CommitOptionPreviewStep);
+try {
+  Step.jsonID('informeCommitOptionPreview', CommitOptionPreviewStep);
+} catch {
+  // A dev server that reloads this module keeps ProseMirror, which has the id already.
+}
 
 function entryNodeToText(node: ProseMirrorNode): string {
   let text = '';
