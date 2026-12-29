@@ -22,13 +22,12 @@ const colorWidget: InputWidget = (ctx) => {
 
   const picker = document.createElement('input');
   picker.type = 'color';
-  picker.tabIndex = -1;
   picker.className = 'informe-entry-color-picker';
-  picker.setAttribute('aria-hidden', 'true');
+  picker.setAttribute('aria-label', `Pick a color: ${ctx.label}`);
   swatch.append(picker);
 
   const handleInput = () => {
-    ctx.setValue(picker.value);
+    ctx.setValue(picker.value, { group: true });
   };
 
   picker.addEventListener('input', handleInput);
@@ -36,8 +35,14 @@ const colorWidget: InputWidget = (ctx) => {
     picker.removeEventListener('input', handleInput);
   });
 
-  ctx.onUpdate((value) => {
-    picker.value = value;
+  ctx.onUpdate((value, { readOnly }) => {
+    // The picker takes only #rrggbb. While the text is anything else, it keeps its last color.
+    if (/^#[0-9a-f]{6}$/i.test(value.trim())) {
+      picker.value = value.trim();
+    }
+
+    picker.disabled = readOnly;
+    swatch.style.backgroundColor = '';
     swatch.style.backgroundColor = value;
 
     if (value.trim() && swatch.style.backgroundColor) {

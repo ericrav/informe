@@ -4,6 +4,7 @@ import {
   type InputOptionList,
   type InputWidget,
 } from './input';
+import { isDate } from './value';
 
 export interface DateInputOptions {
   label?: string;
@@ -44,24 +45,30 @@ export function createNativeDateWidget(
   className: string,
   label: string,
   createIcon: () => SVGSVGElement,
+  isValid: (text: string) => boolean,
 ): InputWidget {
   return (ctx) => {
     const wrapper = document.createElement('span');
     wrapper.contentEditable = 'false';
     wrapper.className = `informe-entry-widget ${className}`;
-    wrapper.setAttribute('role', 'button');
-    wrapper.setAttribute('aria-label', label);
-    wrapper.append(createIcon());
 
+    // The input only gives the button a native picker. A click on its own text would not open one.
     const picker = document.createElement('input');
     picker.type = inputType;
     picker.tabIndex = -1;
     picker.className = 'informe-entry-native-picker';
     picker.setAttribute('aria-hidden', 'true');
-    wrapper.append(picker);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'informe-entry-picker-button';
+    button.setAttribute('aria-label', `${label}: ${ctx.label}`);
+    button.append(createIcon());
+    button.addEventListener('click', () => picker.showPicker());
+    wrapper.append(picker, button);
 
     const handleChange = () => {
       ctx.setValue(picker.value);
+      button.focus();
     };
 
     picker.addEventListener('change', handleChange);
@@ -69,8 +76,9 @@ export function createNativeDateWidget(
       picker.removeEventListener('change', handleChange);
     });
 
-    ctx.onUpdate((value) => {
-      picker.value = value;
+    ctx.onUpdate((value, { readOnly }) => {
+      button.disabled = readOnly;
+      picker.value = isValid(value) ? value : '';
 
       if (typeof ctx.descriptor.min === 'string') {
         picker.min = ctx.descriptor.min;
@@ -100,6 +108,7 @@ const dateWidget = createNativeDateWidget(
   'informe-entry-widget-date',
   'Choose date',
   createCalendarIcon,
+  isDate,
 );
 
 export function date(options: DateInputOptions = {}): InputDescriptor<string> {

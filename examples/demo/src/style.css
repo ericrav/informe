@@ -22,8 +22,19 @@ body {
   min-width: 0;
 }
 
-#editor {
+#editor,
+#form {
   margin-bottom: 12px;
+}
+
+.demo-form {
+  --informe-divider-color: #edf0f4;
+}
+
+.zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .eyebrow {
@@ -35,7 +46,8 @@ body {
   text-transform: uppercase;
 }
 
-#output {
+#output,
+#form-output {
   min-height: 160px;
   margin: 0;
   padding: 18px;

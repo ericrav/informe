@@ -1,5 +1,6 @@
 import {
   Fragment,
+  type ResolvedPos,
   Schema,
   Slice,
   type Node as ProseMirrorNode,
@@ -9,6 +10,7 @@ import {
   Plugin,
   PluginKey,
   Selection,
+  TextSelection,
   type Transaction,
 } from 'prosemirror-state';
 import {
@@ -28,6 +30,7 @@ import {
 } from 'prosemirror-transform';
 import { EntryStamper, orderBetween } from './id';
 import { diffEntries, type ChangeRecord } from './changes';
+import { formatValue, isPatternValid, parseValue, valuesEqual, type ParsedValue } from './value';
 import type {
   Entry,
   IdGenerator,
@@ -37,8 +40,11 @@ import type {
   SchemaDescriptor,
   SchemaDescriptorMap,
   WidgetCleanup,
+  WidgetState,
   WidgetUpdateCallback,
 } from './input';
+
+export { isPatternValid };
 
 interface EntryCursorSnapshot {
   id: string;
@@ -86,6 +92,43 @@ export interface EntryEditorOptions {
   onSave?: EntryChangeHandler;
   className?: string;
   idGenerator?: IdGenerator;
+  /** The editor's accessible name. */
+  ariaLabel?: string;
+  /** Show the text and widgets, but allow no edits. */
+  readOnly?: boolean;
+  /**
+   * Show each key as a fixed label and make only the values editable. Entries
+   * can't be added, removed, or split.
+   */
+  lockKeys?: boolean;
+  /** Describes keys that the schema doesn't have. With it, they get no warning style. */
+  unknown?: SchemaDescriptor;
+  /** Keep an undo history (the default). A nested editor leaves it to the outer one. */
+  history?: boolean;
+  /** Reads an entry's value. `Informe` uses it to keep untouched values exact. */
+  resolveValue?: (entry: Entry, descriptor: SchemaDescriptor | undefined) => ParsedValue;
+}
+
+/** A dot next to a field's name, such as "edited". Style it by `[data-marker=name]`. */
+export interface InformeMarker {
+  name: string;
+  label: string;
+}
+
+export interface EntryError {
+  id: string;
+  key: string;
+  text: string;
+  message: string;
+}
+
+/** What the plugins share with the editor. The editor changes it, then redraws. */
+interface EditorContext {
+  readOnly: boolean;
+  lockKeys: boolean;
+  unknown: SchemaDescriptor | undefined;
+  markers: Record<string, readonly InformeMarker[]>;
+  resolveValue: NonNullable<EntryEditorOptions['resolveValue']>;
 }
 
 const entrySchema = new Schema({
@@ -97,6 +140,8 @@ const entrySchema = new Schema({
         disabled: { default: false },
         id: { default: null },
         order: { default: null },
+        // A locked entry's key. Its content is then the value alone.
+        key: { default: null },
       },
       toDOM(node) {
         const attrs: Record<string, string> = {
@@ -174,33 +219,51 @@ function parseEntryNodeText(text: string): Entry {
   return entry;
 }
 
-export function isPatternValid(
-  value: string,
-  descriptor: SchemaDescriptor,
-): boolean {
-  if (descriptor.pattern == null || descriptor.type !== 'string') {
-    return true;
-  }
-
-  if (value.trim() === '') {
-    return false;
-  }
-
-  const regex =
-    descriptor.pattern instanceof RegExp
-      ? descriptor.pattern
-      : new RegExp(`^(?:${descriptor.pattern})$`);
-
-  regex.lastIndex = 0;
-
-  return regex.test(value);
+/** Where an entry's key and value are in its text. Offsets match document offsets, as a line break is one of each. */
+interface EntryParts {
+  text: string;
+  key: string;
+  value: string;
+  /** Where the value starts, or -1 without a separator. */
+  valueStart: number;
+  locked: boolean;
 }
 
-function entriesToDoc(entries: readonly Entry[]): ProseMirrorNode {
+function entryParts(node: ProseMirrorNode): EntryParts {
+  const text = entryNodeToText(node);
+
+  if (node.attrs.key != null) {
+    return {
+      text,
+      key: String(node.attrs.key),
+      value: text,
+      valueStart: 0,
+      locked: true,
+    };
+  }
+
+  const colonIndex = text.indexOf(':');
+
+  return {
+    text,
+    key: (colonIndex === -1 ? text : text.slice(0, colonIndex)).trim(),
+    value: colonIndex === -1 ? '' : text.slice(colonIndex + 1),
+    valueStart: colonIndex === -1 ? -1 : colonIndex + 1,
+    locked: false,
+  };
+}
+
+function isReplaced(descriptor: SchemaDescriptor | undefined): boolean {
+  return descriptor?.widget != null && descriptor.widgetDisplay === 'replace';
+}
+
+function entriesToDoc(entries: readonly Entry[], lockKeys = false): ProseMirrorNode {
   const nodes = entries.map((entry) => {
-    const text = entry.value === '' && !entry.hasSeparator
-      ? entry.key
-      : `${entry.key}:${entry.value}`;
+    const text = lockKeys
+      ? entry.value
+      : entry.value === '' && !entry.hasSeparator
+        ? entry.key
+        : `${entry.key}:${entry.value}`;
     const content = entryTextToContent(text);
 
     return entrySchema.nodes.entry.create(
@@ -208,6 +271,7 @@ function entriesToDoc(entries: readonly Entry[]): ProseMirrorNode {
         disabled: entry.disabled ?? false,
         id: entry.id ?? null,
         order: entry.order ?? null,
+        key: lockKeys ? entry.key : null,
       },
       content,
     );
@@ -309,6 +373,13 @@ class CommitOptionPreviewStep extends Step {
 
 Step.jsonID('informeCommitOptionPreview', CommitOptionPreviewStep);
 
+/** The key and value of an entry node, without its id, order, and state. */
+function entryText(node: ProseMirrorNode): Entry {
+  return node.attrs.key == null
+    ? parseEntryNodeText(entryNodeToText(node))
+    : { key: String(node.attrs.key), value: entryNodeToText(node) };
+}
+
 function entryNodeToText(node: ProseMirrorNode): string {
   let text = '';
 
@@ -328,7 +399,7 @@ function docToEntries(doc: ProseMirrorNode): RawEntry[] {
   const entries: RawEntry[] = [];
 
   doc.forEach((node) => {
-    const entry = parseEntryNodeText(entryNodeToText(node));
+    const entry = entryText(node);
 
     if (node.attrs.id) {
       entry.id = node.attrs.id as string;
@@ -348,6 +419,7 @@ function docToEntries(doc: ProseMirrorNode): RawEntry[] {
   return entries;
 }
 
+const replaceEntriesKey = new PluginKey('replaceEntries');
 const schemaHintsKey = new PluginKey<DecorationSet>('schemaHints');
 const focusedEntryKey = new PluginKey<DecorationSet>('focusedEntry');
 const schemaKeyTypeaheadKey = new PluginKey<SchemaKeyTypeaheadPluginState>(
@@ -411,44 +483,6 @@ function hasTooltipContent(descriptor: SchemaDescriptor): boolean {
     descriptor.default != null ||
     descriptor.placeholder != null,
   );
-}
-
-function createPatternWarningIcon(pattern: string | RegExp): HTMLElement {
-  const wrapper = document.createElement('span');
-  wrapper.contentEditable = 'false';
-  wrapper.className = 'informe-entry-pattern-warning';
-  wrapper.title = `Value doesn't match pattern: ${pattern}`;
-  wrapper.setAttribute('aria-label', 'Value does not match pattern');
-
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-
-  const triangle = document.createElementNS(
-    'http://www.w3.org/2000/svg',
-    'path',
-  );
-  triangle.setAttribute('d', 'M8 1.5 15.5 14.5h-15L8 1.5Z');
-
-  const line = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-  line.setAttribute('x', '7.25');
-  line.setAttribute('y', '5');
-  line.setAttribute('width', '1.5');
-  line.setAttribute('height', '5.25');
-  line.setAttribute('rx', '0.75');
-  line.setAttribute('fill', '#fff');
-
-  const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-  dot.setAttribute('cx', '8');
-  dot.setAttribute('cy', '12');
-  dot.setAttribute('r', '0.85');
-  dot.setAttribute('fill', '#fff');
-
-  svg.append(triangle, line, dot);
-  wrapper.append(svg);
-
-  return wrapper;
 }
 
 function createOptionsButton(
@@ -589,6 +623,10 @@ interface WidgetInstance {
   descriptor: SchemaDescriptor;
   offset: number;
   value: string;
+  /** What the widget last drew with, to skip updates that change nothing. */
+  state: WidgetState;
+  /** Set by the widget, for a problem that the text doesn't show. */
+  error: string | null;
   updateCallbacks: WidgetUpdateCallback[];
   currentCleanups: Array<WidgetCleanup | void>;
   destroyCallbacks: WidgetCleanup[];
@@ -597,6 +635,7 @@ interface WidgetInstance {
 interface WidgetEntrySnapshot {
   key: string;
   value: string;
+  state: WidgetState;
   descriptor: SchemaDescriptor;
   offset: number;
 }
@@ -604,6 +643,17 @@ interface WidgetEntrySnapshot {
 class WidgetInstanceController {
   private readonly instances = new Map<string, WidgetInstance>();
   private view: EditorView | undefined;
+
+  constructor(private readonly context: EditorContext) {}
+
+  /** The widget of an entry, for moving focus to it. */
+  elementFor(entryId: string): HTMLElement | undefined {
+    return this.instances.get(`id:${entryId}`)?.element;
+  }
+
+  errorFor(entryId: string): string | null {
+    return this.instances.get(`id:${entryId}`)?.error ?? null;
+  }
 
   setView(view: EditorView): void {
     this.view = view;
@@ -628,10 +678,7 @@ class WidgetInstanceController {
       }
 
       instance.offset = snapshot.offset;
-
-      if (instance.value !== snapshot.value) {
-        this.updateInstance(instance, snapshot.value);
-      }
+      this.refreshInstance(instance, snapshot.value, snapshot.state);
     }
 
     for (const [key, instance] of this.instances) {
@@ -654,18 +701,17 @@ class WidgetInstanceController {
     key: string,
     descriptor: SchemaDescriptor,
     value: string,
+    state: WidgetState,
     offset: number,
     view: EditorView,
+    label: string,
   ): HTMLElement {
     this.view = view;
     const existing = this.instances.get(key);
 
     if (existing && existing.descriptor === descriptor) {
       existing.offset = offset;
-
-      if (existing.value !== value) {
-        this.updateInstance(existing, value);
-      }
+      this.refreshInstance(existing, value, state);
 
       return existing.element;
     }
@@ -675,7 +721,7 @@ class WidgetInstanceController {
       this.instances.delete(key);
     }
 
-    const instance = this.createInstance(key, descriptor, value, offset);
+    const instance = this.createInstance(key, descriptor, value, state, offset, label);
     this.instances.set(key, instance);
     return instance.element;
   }
@@ -684,7 +730,9 @@ class WidgetInstanceController {
     key: string,
     descriptor: SchemaDescriptor,
     value: string,
+    state: WidgetState,
     offset: number,
+    label: string,
   ): WidgetInstance {
     if (!descriptor.widget) {
       throw new Error('Cannot create informe widget without a widget factory.');
@@ -696,14 +744,23 @@ class WidgetInstanceController {
       descriptor,
       offset,
       value,
+      state,
+      error: null,
       updateCallbacks: [],
       currentCleanups: [],
       destroyCallbacks: [],
     };
     const context: InputWidgetContext = {
       descriptor,
-      setValue: (nextValue) => {
-        this.setValue(instance, nextValue);
+      label,
+      setValue: (nextValue, { group = false } = {}) => {
+        this.setText(instance, formatValue(nextValue, descriptor), group);
+      },
+      setText: (text) => {
+        this.setText(instance, text, true);
+      },
+      setError: (message) => {
+        this.setError(instance, message);
       },
       onUpdate: (callback) => {
         instance.updateCallbacks.push(callback);
@@ -716,19 +773,40 @@ class WidgetInstanceController {
 
     instance.element = descriptor.widget(context);
     instance.element.contentEditable = 'false';
-    this.updateInstance(instance, value);
+    this.updateInstance(instance, value, state);
 
     return instance;
   }
 
-  private updateInstance(instance: WidgetInstance, value: string): void {
+  private refreshInstance(
+    instance: WidgetInstance,
+    value: string,
+    state: WidgetState,
+  ): void {
+    if (
+      instance.value !== value ||
+      instance.state.readOnly !== state.readOnly ||
+      instance.state.error !== state.error ||
+      !valuesEqual(instance.state.value, state.value)
+    ) {
+      this.updateInstance(instance, value, state);
+    }
+  }
+
+  private updateInstance(
+    instance: WidgetInstance,
+    value: string,
+    state: WidgetState,
+  ): void {
+    instance.value = value;
+    instance.state = state;
     const errors: unknown[] = [];
 
     for (const [index, callback] of instance.updateCallbacks.entries()) {
       this.runCleanup(instance.currentCleanups[index], instance, errors);
 
       try {
-        instance.currentCleanups[index] = callback(value);
+        instance.currentCleanups[index] = callback(value, state);
       } catch (error) {
         this.reportCallbackError(instance, error);
         errors.push(error);
@@ -736,7 +814,6 @@ class WidgetInstanceController {
       }
     }
 
-    instance.value = value;
     this.throwCollectedErrors(errors);
   }
 
@@ -791,10 +868,19 @@ class WidgetInstanceController {
     throw new AggregateError(errors, 'Informe widget callbacks failed.');
   }
 
-  private setValue(instance: WidgetInstance, value: string): void {
+  private setError(instance: WidgetInstance, message: string | null): void {
+    if (instance.error === message) {
+      return;
+    }
+
+    instance.error = message;
+    this.view?.dispatch(this.view.state.tr.setMeta(schemaHintsKey, true));
+  }
+
+  private setText(instance: WidgetInstance, value: string, group: boolean): void {
     const view = this.view;
 
-    if (!view) {
+    if (!view || this.context.readOnly) {
       return;
     }
 
@@ -804,19 +890,21 @@ class WidgetInstanceController {
       return;
     }
 
-    const text = entryNodeToText(node);
-    const colonIndex = text.indexOf(':');
+    const parts = entryParts(node);
 
-    if (colonIndex === -1) {
+    if (parts.valueStart === -1 || parts.value === value) {
       return;
     }
 
-    const from = instance.offset + 1 + colonIndex + 1;
-    const to = instance.offset + 1 + text.length;
-    const transaction = view.state.tr.insertText(value, from, to);
-    transaction.setSelection(Selection.near(transaction.doc.resolve(from + value.length)));
-    view.dispatch(transaction.scrollIntoView());
-    view.focus();
+    const from = instance.offset + 1 + parts.valueStart;
+    const to = instance.offset + 1 + parts.text.length;
+    // Focus and selection stay where they are: the person is using the widget.
+    const transaction = view.state.tr.replaceWith(
+      from,
+      to,
+      entryTextToContent(value),
+    );
+    view.dispatch(group ? transaction : closeHistory(transaction));
   }
 
   private getWidgetEntrySnapshots(
@@ -830,23 +918,17 @@ class WidgetInstanceController {
         return;
       }
 
-      const text = entryNodeToText(node);
-      const colonIndex = text.indexOf(':');
+      const { key, value, valueStart } = entryParts(node);
+      const descriptor = key ? schema[key] : undefined;
 
-      if (!text || colonIndex === -1) {
-        return;
-      }
-
-      const keyText = text.slice(0, colonIndex).trim();
-      const descriptor = keyText ? schema[keyText] : undefined;
-
-      if (!descriptor?.widget) {
+      if (valueStart === -1 || !descriptor?.widget) {
         return;
       }
 
       snapshots.push({
-        key: widgetInstanceKey(node, offset, keyText),
-        value: text.slice(colonIndex + 1),
+        key: widgetInstanceKey(node, offset, key),
+        value,
+        state: widgetState(node, descriptor, this.context),
         descriptor,
         offset,
       });
@@ -854,6 +936,17 @@ class WidgetInstanceController {
 
     return snapshots;
   }
+}
+
+function widgetState(
+  node: ProseMirrorNode,
+  descriptor: SchemaDescriptor,
+  context: EditorContext,
+): WidgetState {
+  return {
+    ...context.resolveValue(entryFromNode(node), descriptor),
+    readOnly: context.readOnly,
+  };
 }
 
 function widgetInstanceKey(
@@ -864,136 +957,161 @@ function widgetInstanceKey(
   return node.attrs.id ? `id:${String(node.attrs.id)}` : `pos:${offset}:${key}`;
 }
 
+/** What the entry's node view draws around the text. It travels on a node decoration. */
+interface EntryDetails {
+  label?: string;
+  markers: readonly InformeMarker[];
+  error?: string;
+}
+
+const NO_MARKERS: readonly InformeMarker[] = [];
+
+/** Later entries win, so earlier enabled ones with the same key have no effect. */
+function overriddenOffsets(doc: ProseMirrorNode): Set<number> {
+  const lastByKey = new Map<string, number>();
+  const overridden = new Set<number>();
+
+  doc.forEach((node, offset) => {
+    const { key } = entryParts(node);
+
+    if (!key || node.attrs.disabled) {
+      return;
+    }
+
+    const previous = lastByKey.get(key);
+
+    if (previous != null) {
+      overridden.add(previous);
+    }
+
+    lastByKey.set(key, offset);
+  });
+
+  return overridden;
+}
+
 function buildDecorations(
   doc: ProseMirrorNode,
   schema: SchemaDescriptorMap,
-  widgetController?: WidgetInstanceController,
+  context: EditorContext,
+  widgetController: WidgetInstanceController,
 ): DecorationSet {
   const decorations: Decoration[] = [];
-  const knownKeys = new Set(Object.keys(schema));
-  const entryKeys: Array<{ key: string; offset: number; disabled: boolean }> =
-    [];
+  const warnUnknown = !context.unknown && Object.keys(schema).length > 0;
+  const overridden = overriddenOffsets(doc);
 
   doc.forEach((node, offset) => {
-    const text = entryNodeToText(node);
+    const parts = entryParts(node);
+    const { text, key, value, valueStart, locked } = parts;
 
-    if (!text) {
+    if (!text && !locked) {
       return;
     }
 
-    const colonIndex = text.indexOf(':');
-    const keyEnd = colonIndex === -1 ? text.length : colonIndex;
-    const key = text.slice(0, keyEnd).trim();
+    const known = key && Object.hasOwn(schema, key) ? schema[key] : undefined;
+    const descriptor = known ?? context.unknown;
+    const enabled = !node.attrs.disabled;
+    const hasValue = valueStart !== -1;
+    const replaced = enabled && hasValue && isReplaced(descriptor);
+    const entryId = node.attrs.id ? String(node.attrs.id) : '';
+    const error = enabled && hasValue
+      ? entryError(node, descriptor, context) ?? widgetController.errorFor(entryId) ?? undefined
+      : undefined;
+    const markers = context.markers[key] ?? NO_MARKERS;
+    const classes = [
+      overridden.has(offset) && 'informe-entry--overridden',
+      replaced && 'informe-entry--replaced',
+      error && 'informe-entry--invalid',
+      descriptor?.type === 'json' && 'informe-entry--json',
+      locked && !value && !replaced && 'informe-entry--blank',
+    ].filter(Boolean).join(' ');
+    const attrs: Record<string, string> = {};
+    const details: EntryDetails = {
+      markers,
+      error,
+      ...(locked ? { label: descriptor?.label ?? key } : {}),
+    };
 
-    if (key) {
-      entryKeys.push({ key, offset, disabled: Boolean(node.attrs.disabled) });
-    }
-  });
-
-  const overriddenOffsets = new Set<number>();
-  const activeKeys = new Set<string>();
-
-  for (let index = entryKeys.length - 1; index >= 0; index--) {
-    const { key, offset, disabled } = entryKeys[index];
-
-    if (disabled) {
-      continue;
-    }
-
-    if (activeKeys.has(key)) {
-      overriddenOffsets.add(offset);
-    } else {
-      activeKeys.add(key);
-    }
-  }
-
-  doc.forEach((node, offset) => {
-    const text = entryNodeToText(node);
-
-    if (!text) {
-      return;
+    if (classes) {
+      attrs.class = classes;
     }
 
-    if (overriddenOffsets.has(offset)) {
+    if (hasValue && !locked) {
+      attrs.style = `--informe-entry-continuation-indent: ${valueStart + 1}ch;`;
+    }
+
+    if (locked && descriptor?.placeholder) {
+      attrs['data-placeholder'] = descriptor.placeholder;
+    }
+
+    decorations.push(
+      Decoration.node(offset, offset + node.nodeSize, attrs, { details }),
+    );
+
+    const contentFrom = offset + 1;
+
+    if (!locked) {
+      const keyEnd = hasValue ? valueStart - 1 : text.length;
+
+      if (key && warnUnknown && !known) {
+        decorations.push(
+          Decoration.inline(contentFrom, contentFrom + keyEnd, {
+            class: 'informe-entry-key--unknown',
+            spellcheck: 'false',
+          }),
+        );
+      }
+
+      if (!hasValue) {
+        return;
+      }
+
       decorations.push(
-        Decoration.node(offset, offset + node.nodeSize, {
-          class: 'informe-entry--overridden',
-        }),
-      );
-    }
-
-    const colonIndex = text.indexOf(':');
-    const keyEnd = colonIndex === -1 ? text.length : colonIndex;
-    const key = text.slice(0, keyEnd).trim();
-
-    if (key && knownKeys.size > 0 && !knownKeys.has(key)) {
-      decorations.push(
-        Decoration.inline(offset + 1, offset + 1 + keyEnd, {
-          class: 'informe-entry-key--unknown',
+        Decoration.inline(contentFrom, contentFrom + keyEnd, {
+          class:
+            descriptor && hasTooltipContent(descriptor)
+              ? 'informe-entry-key informe-entry-key--has-info'
+              : 'informe-entry-key',
           spellcheck: 'false',
         }),
+        Decoration.inline(contentFrom + keyEnd, contentFrom + valueStart, {
+          class: 'informe-entry-separator',
+        }),
+        Decoration.widget(
+          contentFrom + valueStart,
+          () => {
+            const span = document.createElement('span');
+            span.contentEditable = 'false';
+            span.className = 'informe-entry-separator-gap';
+            span.textContent = ' ';
+            return span;
+          },
+          {
+            side: -2,
+            ignoreSelection: true,
+            key: 'informe-entry-separator-gap',
+          },
+        ),
       );
     }
 
-    if (colonIndex === -1) {
-      return;
-    }
-
-    const value = text.slice(colonIndex + 1);
-    const valueFrom = offset + 1 + colonIndex + 1;
-    const descriptor = key ? schema[key] : undefined;
-    const keyClass =
-      descriptor && hasTooltipContent(descriptor)
-        ? 'informe-entry-key informe-entry-key--has-info'
-        : 'informe-entry-key';
-
-    decorations.push(
-      Decoration.node(offset, offset + node.nodeSize, {
-        style: `--informe-entry-continuation-indent: ${colonIndex + 2}ch;`,
-      }),
-    );
-
-    decorations.push(
-      Decoration.inline(offset + 1, offset + 1 + colonIndex, {
-        class: keyClass,
-        spellcheck: 'false',
-      }),
-    );
-    decorations.push(
-      Decoration.inline(offset + 1 + colonIndex, offset + 1 + colonIndex + 1, {
-        class: 'informe-entry-separator',
-      }),
-    );
-    decorations.push(
-      Decoration.widget(
-        valueFrom,
-        () => {
-          const span = document.createElement('span');
-          span.contentEditable = 'false';
-          span.className = 'informe-entry-separator-gap';
-          span.textContent = ' ';
-          return span;
-        },
-        {
-          side: -2,
-          ignoreSelection: true,
-          key: 'informe-entry-separator-gap',
-        },
-      ),
-    );
+    const valueFrom = contentFrom + valueStart;
 
     if (
       descriptor?.options &&
       descriptor.options.length > 0 &&
-      !node.attrs.disabled
+      enabled &&
+      !replaced &&
+      !context.readOnly
     ) {
       decorations.push(
         Decoration.widget(
           valueFrom + value.length,
-          (view, getPos) => createOptionsButton(view, getPos, key),
+          (view, getPos) => createOptionsButton(view, getPos, descriptor.label ?? key),
           {
             side: 1,
             ignoreSelection: true,
+            stopEvent: () => true,
             key: [
               'informe-entry-options',
               widgetInstanceKey(node, offset, key),
@@ -1004,7 +1122,7 @@ function buildDecorations(
       );
     }
 
-    if (descriptor?.widget && !node.attrs.disabled && widgetController) {
+    if (known?.widget && enabled) {
       const widgetKey = widgetInstanceKey(node, offset, key);
 
       decorations.push(
@@ -1013,67 +1131,76 @@ function buildDecorations(
           (view) =>
             widgetController.getOrCreate(
               widgetKey,
-              descriptor,
+              known,
               value,
+              widgetState(node, known, context),
               offset,
               view,
+              known.label ?? key,
             ),
           {
             side: -1,
             ignoreSelection: true,
+            // The widget's own controls handle their keys, clicks, and pastes.
+            stopEvent: () => true,
             key: `informe-entry-widget-${widgetKey}`,
           },
         ),
       );
     }
 
-    if (colonIndex + 1 < text.length) {
-      decorations.push(
-        Decoration.inline(valueFrom, offset + 1 + text.length, {
-          class: 'informe-entry-value',
-        }),
-      );
-
-      addValueWhitespaceDecorations(decorations, value, valueFrom);
-      addValueNewlineDecorations(decorations, value, valueFrom);
+    if (!value) {
+      return;
     }
 
-    if (
-      descriptor &&
-      !node.attrs.disabled &&
-      descriptor.pattern != null &&
-      !isPatternValid(value, descriptor)
-    ) {
-      decorations.push(
-        Decoration.widget(
-          valueFrom,
-          () => createPatternWarningIcon(descriptor.pattern as string | RegExp),
-          { side: -1, ignoreSelection: true },
-        ),
-      );
+    decorations.push(
+      Decoration.inline(valueFrom, valueFrom + value.length, {
+        class: replaced
+          ? 'informe-entry-value informe-entry-value--replaced'
+          : 'informe-entry-value',
+        ...(descriptor?.type && descriptor.type !== 'string' && descriptor.type !== 'any'
+          ? { spellcheck: 'false' }
+          : {}),
+      }),
+    );
+
+    if (!replaced) {
+      addValueWhitespaceDecorations(decorations, value, valueFrom);
+
+      if (descriptor?.type !== 'json') {
+        addValueNewlineDecorations(decorations, value, valueFrom);
+      }
     }
   });
 
   return DecorationSet.create(doc, decorations);
 }
 
-function schemaHintsPlugin(schemaRef: {
-  current: SchemaDescriptorMap;
-}): Plugin {
-  const widgetController = new WidgetInstanceController();
+function entryError(
+  node: ProseMirrorNode,
+  descriptor: SchemaDescriptor | undefined,
+  context: EditorContext,
+): string | undefined {
+  return context.resolveValue(entryFromNode(node), descriptor).error;
+}
 
+function schemaHintsPlugin(
+  schemaRef: { current: SchemaDescriptorMap },
+  context: EditorContext,
+  widgetController: WidgetInstanceController,
+): Plugin {
   return new Plugin({
     key: schemaHintsKey,
     state: {
       init(_, state) {
-        return buildDecorations(state.doc, schemaRef.current, widgetController);
+        return buildDecorations(state.doc, schemaRef.current, context, widgetController);
       },
       apply(transaction, oldDecorations) {
         if (transaction.docChanged || transaction.getMeta(schemaHintsKey)) {
-          widgetController.sync(transaction.doc, schemaRef.current);
           return buildDecorations(
             transaction.doc,
             schemaRef.current,
+            context,
             widgetController,
           );
         }
@@ -1090,8 +1217,16 @@ function schemaHintsPlugin(schemaRef: {
       widgetController.setView(view);
 
       return {
-        update(updatedView) {
+        // Here, not in `apply`: widgets run host code, which may write back.
+        update(updatedView, previousState) {
           widgetController.setView(updatedView);
+
+          if (
+            schemaHintsKey.getState(updatedView.state) !==
+            schemaHintsKey.getState(previousState)
+          ) {
+            widgetController.sync(updatedView.state.doc, schemaRef.current);
+          }
         },
         destroy() {
           widgetController.destroyAll();
@@ -1308,6 +1443,17 @@ export function getSchemaValueTypeaheadMatch(
   };
 }
 
+function valueTypeaheadMatchAt(
+  node: ProseMirrorNode,
+  offset: number,
+): SchemaValueTypeaheadMatch | undefined {
+  const { text, locked } = entryParts(node);
+
+  return locked
+    ? { query: text.slice(0, offset), replaceFromOffset: 0, replaceToOffset: text.length }
+    : getSchemaValueTypeaheadMatch(text, offset);
+}
+
 function normalizeInputOption(option: string | InputOption): SchemaValueSuggestion {
   if (typeof option === 'string') {
     return { value: option };
@@ -1402,6 +1548,10 @@ function getActiveSchemaKeyTypeahead(
     return undefined;
   }
 
+  if ($from.parent.attrs.key != null) {
+    return undefined;
+  }
+
   const match = getSchemaKeyTypeaheadMatch(
     entryNodeToText($from.parent),
     $from.parentOffset,
@@ -1445,21 +1595,11 @@ function getEntryKeys(doc: ProseMirrorNode): ReadonlySet<string> {
   const keys = new Set<string>();
 
   doc.forEach((node) => {
-    const text = entryNodeToText(node);
+    const { key } = entryParts(node);
 
-    if (!text) {
-      return;
+    if (key) {
+      keys.add(key);
     }
-
-    const colonIndex = text.indexOf(':');
-    const keyEnd = colonIndex === -1 ? text.length : colonIndex;
-    const key = text.slice(0, keyEnd).trim();
-
-    if (!key) {
-      return;
-    }
-
-    keys.add(key);
   });
 
   return keys;
@@ -1503,6 +1643,8 @@ class SchemaKeyTypeaheadView {
     this.element.addEventListener('mousedown', this.handleMouseDown);
     this.element.addEventListener('mouseover', this.handleMouseOver);
     document.body.append(this.element);
+    window.addEventListener('scroll', this.handleScroll, true);
+    window.addEventListener('resize', this.handleScroll);
     this.update(view, inactiveSchemaKeyTypeaheadState);
   }
 
@@ -1567,6 +1709,8 @@ class SchemaKeyTypeaheadView {
   destroy(): void {
     this.element.removeEventListener('mousedown', this.handleMouseDown);
     this.element.removeEventListener('mouseover', this.handleMouseOver);
+    window.removeEventListener('scroll', this.handleScroll, true);
+    window.removeEventListener('resize', this.handleScroll);
     this.element.remove();
   }
 
@@ -1616,7 +1760,9 @@ class SchemaKeyTypeaheadView {
     }
 
     if (event.key === 'Escape') {
+      // The list takes this one. The page may use the next Escape for something else.
       event.preventDefault();
+      event.stopPropagation();
       this.dismissedSignature = this.active.signature;
       this.active = undefined;
       this.hide();
@@ -1652,6 +1798,13 @@ class SchemaKeyTypeaheadView {
       };
     }
   }
+
+  /** The popup is fixed to the window, so it follows the caret when anything but its own list scrolls. */
+  private readonly handleScroll = (event: Event) => {
+    if (!(event.target instanceof Node && this.element.contains(event.target))) {
+      this.position();
+    }
+  };
 
   private readonly handleMouseDown = (event: MouseEvent) => {
     const item = (event.target as HTMLElement).closest(
@@ -1761,18 +1914,8 @@ class SchemaKeyTypeaheadView {
     }
 
     try {
-      const rect = this.view.coordsAtPos(this.active.anchor);
       this.element.classList.add('informe-schema-typeahead--visible');
-      this.element.style.top = `${rect.bottom + 4}px`;
-      this.element.style.left = `${rect.left}px`;
-
-      const margin = 8;
-      const popupWidth = this.element.offsetWidth;
-      const maxLeft = window.innerWidth - popupWidth - margin;
-
-      if (rect.left > maxLeft) {
-        this.element.style.left = `${Math.max(margin, maxLeft)}px`;
-      }
+      placePopup(this.element, this.view.coordsAtPos(this.active.anchor), this.view.dom);
     } catch {
       this.hide();
     }
@@ -1842,6 +1985,67 @@ class SchemaKeyTypeaheadView {
     }
 
     return item;
+  }
+}
+
+interface CaretRect {
+  top: number;
+  bottom: number;
+  left: number;
+}
+
+/** Below the caret, or above it when there is more room there. Hidden when the caret scrolls out of view. */
+function placePopup(popup: HTMLElement, rect: CaretRect, editor: HTMLElement): void {
+  copyTheme(editor, popup);
+  const margin = 8;
+  const gap = 4;
+  const height = popup.offsetHeight;
+  const roomBelow = window.innerHeight - rect.bottom - gap - margin;
+  const above = height > roomBelow && rect.top > window.innerHeight - rect.bottom;
+  const maxLeft = window.innerWidth - popup.offsetWidth - margin;
+
+  popup.style.visibility = isScrolledAway(editor, rect) ? 'hidden' : '';
+  popup.style.top = `${above ? Math.max(margin, rect.top - gap - height) : rect.bottom + gap}px`;
+  popup.style.left = `${Math.max(margin, Math.min(rect.left, maxLeft))}px`;
+}
+
+function isScrolledAway(editor: HTMLElement, rect: CaretRect): boolean {
+  for (let parent = editor.parentElement; parent; parent = parent.parentElement) {
+    if (parent.scrollHeight <= parent.clientHeight || parent === document.documentElement) {
+      continue;
+    }
+
+    if (!/auto|scroll/.test(getComputedStyle(parent).overflowY)) {
+      continue;
+    }
+
+    const box = parent.getBoundingClientRect();
+
+    if (rect.bottom <= box.top || rect.top >= box.bottom) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const THEME_VARIABLES = [
+  '--informe-font-family',
+  '--informe-font-mono',
+  '--informe-bg-primary',
+  '--informe-bg-secondary',
+  '--informe-border-color',
+  '--informe-text-primary',
+  '--informe-text-secondary',
+  '--informe-key-color',
+];
+
+/** Popups are children of the body, so they don't inherit the editor's variables. */
+function copyTheme(editor: HTMLElement, popup: HTMLElement): void {
+  const style = getComputedStyle(editor);
+
+  for (const name of THEME_VARIABLES) {
+    popup.style.setProperty(name, style.getPropertyValue(name));
   }
 }
 
@@ -1945,18 +2149,16 @@ function getActiveSchemaValueTypeahead(
     return undefined;
   }
 
-  const text = entryNodeToText($from.parent);
-  const match = getSchemaValueTypeaheadMatch(text, $from.parentOffset);
+  const { key, value: currentValue } = entryParts($from.parent);
+  const match = valueTypeaheadMatchAt($from.parent, $from.parentOffset);
 
   if (!match) {
     return undefined;
   }
 
-  const colonIndex = text.indexOf(':');
-  const key = text.slice(0, colonIndex).trim();
   const descriptor = key ? schema[key] : undefined;
 
-  if (!descriptor || !descriptor.options || descriptor.options.length === 0) {
+  if (!descriptor || isReplaced(descriptor) || !descriptor.options || descriptor.options.length === 0) {
     return undefined;
   }
 
@@ -1980,7 +2182,6 @@ function getActiveSchemaValueTypeahead(
     return undefined;
   }
 
-  const currentValue = text.slice(colonIndex + 1);
   const entryStart = $from.start();
   const from = entryStart + match.replaceFromOffset;
   const to = entryStart + match.replaceToOffset;
@@ -2044,6 +2245,8 @@ class SchemaValueTypeaheadView {
     this.element.addEventListener('mousedown', this.handleMouseDown);
     this.element.addEventListener('mouseover', this.handleMouseOver);
     document.body.append(this.element);
+    window.addEventListener('scroll', this.handleScroll, true);
+    window.addEventListener('resize', this.handleScroll);
     this.update(view, inactiveSchemaValueTypeaheadState);
   }
 
@@ -2144,6 +2347,8 @@ class SchemaValueTypeaheadView {
   destroy(): void {
     this.element.removeEventListener('mousedown', this.handleMouseDown);
     this.element.removeEventListener('mouseover', this.handleMouseOver);
+    window.removeEventListener('scroll', this.handleScroll, true);
+    window.removeEventListener('resize', this.handleScroll);
     this.element.remove();
   }
 
@@ -2279,7 +2484,9 @@ class SchemaValueTypeaheadView {
     }
 
     if (event.key === 'Escape') {
+      // The list takes this one. The page may use the next Escape for something else.
       event.preventDefault();
+      event.stopPropagation();
       this.restoreSession();
       return true;
     }
@@ -2328,10 +2535,7 @@ class SchemaValueTypeaheadView {
     }
 
     if (
-      getSchemaValueTypeaheadMatch(
-        entryNodeToText($from.parent),
-        $from.parentOffset,
-      )
+      valueTypeaheadMatchAt($from.parent, $from.parentOffset)
     ) {
       this.openRequest = {
         openRequested: true,
@@ -2355,12 +2559,16 @@ class SchemaValueTypeaheadView {
     }
 
     return (
-      getSchemaValueTypeaheadMatch(
-        entryNodeToText($from.parent),
-        $from.parentOffset,
-      ) != null
+      valueTypeaheadMatchAt($from.parent, $from.parentOffset) != null
     );
   }
+
+  /** The popup is fixed to the window, so it follows the caret when anything but its own list scrolls. */
+  private readonly handleScroll = (event: Event) => {
+    if (!(event.target instanceof Node && this.element.contains(event.target))) {
+      this.position();
+    }
+  };
 
   private readonly handleMouseDown = (event: MouseEvent) => {
     const item = (event.target as HTMLElement).closest(
@@ -2445,18 +2653,8 @@ class SchemaValueTypeaheadView {
     }
 
     try {
-      const rect = this.view.coordsAtPos(this.active.anchor);
       this.element.classList.add('informe-schema-typeahead--visible');
-      this.element.style.top = `${rect.bottom + 4}px`;
-      this.element.style.left = `${rect.left}px`;
-
-      const margin = 8;
-      const popupWidth = this.element.offsetWidth;
-      const maxLeft = window.innerWidth - popupWidth - margin;
-
-      if (rect.left > maxLeft) {
-        this.element.style.left = `${Math.max(margin, maxLeft)}px`;
-      }
+      placePopup(this.element, this.view.coordsAtPos(this.active.anchor), this.view.dom);
     } catch {
       this.hide();
     }
@@ -2626,6 +2824,90 @@ function schemaValueTypeaheadPlugin(schemaRef: {
   });
 }
 
+/** The entry that holds a position, or undefined when the position is between entries. */
+function entryAt($position: ResolvedPos): { node: ProseMirrorNode; start: number; parts: EntryParts } | undefined {
+  const node = $position.parent;
+
+  return node.type === entrySchema.nodes.entry
+    ? { node, start: $position.start(), parts: entryParts(node) }
+    : undefined;
+}
+
+function spansEntries({ $from, $to }: Selection): boolean {
+  return !$from.sameParent($to);
+}
+
+/**
+ * Deletes the selected text. Locked entries lose their text but stay, and
+ * entries that a widget stands in for keep their value.
+ */
+function deleteSelectedText(state: EditorState, schema: SchemaDescriptorMap): Transaction {
+  const { selection } = state;
+  const transaction = state.tr;
+
+  if (!spansEntries(selection) || state.doc.firstChild?.attrs.key == null) {
+    return transaction.deleteSelection();
+  }
+
+  const ranges: Array<[number, number]> = [];
+
+  state.doc.forEach((node, offset) => {
+    const from = Math.max(selection.from, offset + 1);
+    const to = Math.min(selection.to, offset + 1 + node.content.size);
+
+    if (from < to && !isReplaced(schema[entryParts(node).key])) {
+      ranges.push([from, to]);
+    }
+  });
+
+  for (const [from, to] of ranges.reverse()) {
+    transaction.delete(from, to);
+  }
+
+  return transaction.setSelection(
+    Selection.near(transaction.doc.resolve(transaction.mapping.map(selection.from))),
+  );
+}
+
+/** Inserts text with its line breaks, in one entry. */
+function insertValueText(state: EditorState, text: string): Transaction {
+  const { from, to } = state.selection;
+  const transaction = state.tr.replaceWith(from, to, entryTextToContent(text));
+
+  return transaction
+    .setSelection(Selection.near(transaction.doc.resolve(from + text.length)))
+    .scrollIntoView();
+}
+
+/** A line break that keeps the current line's indent, for JSON and other multi-line values. */
+function insertIndentedNewline(state: EditorState): Transaction {
+  const { parentOffset, parent } = state.selection.$from;
+  const before = entryNodeToText(parent).slice(0, parentOffset);
+  const line = before.slice(before.lastIndexOf('\n') + 1);
+  const indent = /^ */.exec(line)?.[0] ?? '';
+  const isOpen = /[[{]\s*$/.test(line);
+
+  return insertValueText(state, `\n${indent}${isOpen ? '  ' : ''}`);
+}
+
+/** The value's text as a selection, as when Tab enters a form field. */
+function valueSelection(doc: ProseMirrorNode, offset: number): TextSelection | undefined {
+  const node = doc.nodeAt(offset);
+
+  if (!node) {
+    return undefined;
+  }
+
+  const { valueStart, text } = entryParts(node);
+  const start = offset + 1;
+
+  return TextSelection.create(
+    doc,
+    start + Math.max(0, valueStart),
+    start + text.length,
+  );
+}
+
 function insertEntry(
   state: EditorState,
   dispatch?: (transaction: Transaction) => void,
@@ -2682,10 +2964,9 @@ function insertValueNewline(
     return false;
   }
 
-  const text = entryNodeToText($from.parent);
-  const colonIndex = text.indexOf(':');
+  const { valueStart } = entryParts($from.parent);
 
-  if (colonIndex === -1 || $from.parentOffset <= colonIndex) {
+  if (valueStart === -1 || $from.parentOffset < valueStart) {
     return false;
   }
 
@@ -2721,6 +3002,33 @@ function deleteEmptyEntry(
   }
 
   dispatch(state.tr.delete($from.before(), $from.after()).scrollIntoView());
+
+  return true;
+}
+
+/** Delete at the end of an entry brings the next one up. */
+function joinWithNextEntry(
+  state: EditorState,
+  dispatch?: (transaction: Transaction) => void,
+): boolean {
+  const { $from, empty } = state.selection;
+
+  if (
+    !empty ||
+    $from.parent.type !== entrySchema.nodes.entry ||
+    $from.parentOffset !== $from.parent.content.size ||
+    $from.after() >= state.doc.content.size
+  ) {
+    return false;
+  }
+
+  const next = state.doc.nodeAt($from.after());
+
+  if ($from.parent.content.size === 0) {
+    dispatch?.(state.tr.delete($from.before(), $from.after()).scrollIntoView());
+  } else if (next) {
+    dispatch?.(state.tr.join($from.after()).scrollIntoView());
+  }
 
   return true;
 }
@@ -2904,12 +3212,49 @@ function decorationStyle(decorations: readonly Decoration[]): string {
   return style;
 }
 
+function entryDetails(decorations: readonly Decoration[]): EntryDetails | undefined {
+  for (const decoration of decorations) {
+    if (decoration.spec.details) {
+      return decoration.spec.details as EntryDetails;
+    }
+  }
+
+  return undefined;
+}
+
+function decorationPlaceholder(decorations: readonly Decoration[]): string | undefined {
+  for (const decoration of decorations) {
+    const placeholder = (
+      decoration as unknown as { type?: { attrs?: Record<string, string> } }
+    ).type?.attrs?.['data-placeholder'];
+
+    if (placeholder) {
+      return placeholder;
+    }
+  }
+
+  return undefined;
+}
+
+function renderMarkers(markers: readonly InformeMarker[]): HTMLElement[] {
+  return markers.map(({ name, label }) => {
+    const marker = document.createElement('span');
+    marker.className = 'informe-marker';
+    marker.dataset.marker = name;
+    marker.title = label;
+    marker.setAttribute('role', 'img');
+    marker.setAttribute('aria-label', label);
+    return marker;
+  });
+}
+
 function applyEntryDecorationAttrs(
   dom: HTMLElement,
   disabled: boolean,
+  locked: boolean,
   decorations: readonly Decoration[],
 ): void {
-  dom.className = `informe-entry${disabled ? ' informe-entry--disabled' : ''}${decorationClasses(decorations)}`;
+  dom.className = `informe-entry${locked ? ' informe-entry--locked' : ''}${disabled ? ' informe-entry--disabled' : ''}${decorationClasses(decorations)}`;
 
   const style = decorationStyle(decorations);
 
@@ -2927,6 +3272,7 @@ interface EntryGutterSlotBinding {
 }
 
 interface EntryNodeViewHooks {
+  isReadOnly: () => boolean;
   registerGutterSlot: (
     entryId: string,
     binding: EntryGutterSlotBinding,
@@ -2939,10 +3285,10 @@ function createEntryNodeView(
   view: EditorView,
   getPosition: () => number | undefined,
   decorations: readonly Decoration[],
-  hooks?: EntryNodeViewHooks,
+  hooks: EntryNodeViewHooks,
 ): NodeView {
   const dom = document.createElement('div');
-  applyEntryDecorationAttrs(dom, Boolean(node.attrs.disabled), decorations);
+  const locked = node.attrs.key != null;
 
   const toggleWrapper = document.createElement('span');
   toggleWrapper.contentEditable = 'false';
@@ -2956,13 +3302,14 @@ function createEntryNodeView(
   toggle.type = 'checkbox';
   toggle.className = 'informe-entry-toggle';
   toggle.tabIndex = -1;
+  toggle.setAttribute('aria-label', 'Use this entry');
   toggle.checked = !node.attrs.disabled;
   toggle.addEventListener('mousedown', (event) => {
     event.preventDefault();
 
     const position = getPosition();
 
-    if (position == null) {
+    if (position == null || hooks.isReadOnly()) {
       return;
     }
 
@@ -2987,7 +3334,67 @@ function createEntryNodeView(
   const contentDOM = document.createElement('div');
   contentDOM.className = 'informe-entry-content';
 
-  dom.append(toggleWrapper, contentDOM);
+  const label = document.createElement('span');
+  label.className = 'informe-entry-label';
+  label.contentEditable = 'false';
+  const labelText = document.createElement('span');
+  labelText.className = 'informe-entry-label-text';
+  const markers = document.createElement('span');
+  markers.className = 'informe-entry-markers';
+  markers.contentEditable = 'false';
+  const error = document.createElement('div');
+  error.className = 'informe-entry-error';
+  error.contentEditable = 'false';
+  error.setAttribute('role', 'status');
+
+  if (locked) {
+    label.append(labelText, markers);
+    dom.append(toggleWrapper, label, contentDOM);
+  } else {
+    dom.append(toggleWrapper, markers, contentDOM);
+  }
+
+  let drawnDetails: string | undefined;
+
+  const drawDecorations = (
+    disabled: boolean,
+    nextDecorations: readonly Decoration[],
+  ): void => {
+    applyEntryDecorationAttrs(dom, disabled, locked, nextDecorations);
+    const placeholder = decorationPlaceholder(nextDecorations);
+
+    if (placeholder) {
+      contentDOM.dataset.placeholder = placeholder;
+    } else {
+      delete contentDOM.dataset.placeholder;
+    }
+
+    // Nobody types in a locked entry that a widget stands in for.
+    if (locked) {
+      const isIsland = dom.classList.contains('informe-entry--replaced');
+      contentDOM.contentEditable = isIsland ? 'false' : 'inherit';
+    }
+
+    const details = entryDetails(nextDecorations);
+    const signature = JSON.stringify(details);
+
+    if (signature === drawnDetails) {
+      return;
+    }
+
+    drawnDetails = signature;
+    labelText.textContent = details?.label ?? '';
+    markers.replaceChildren(...renderMarkers(details?.markers ?? []));
+
+    if (details?.error) {
+      error.textContent = details.error;
+      dom.append(error);
+    } else {
+      error.remove();
+    }
+  };
+
+  drawDecorations(Boolean(node.attrs.disabled), decorations);
 
   const applyEntryDatasetAttrs = (entryNode: ProseMirrorNode): void => {
     if (entryNode.attrs.id) {
@@ -3007,7 +3414,7 @@ function createEntryNodeView(
 
   let mountedEntryId = node.attrs.id ? String(node.attrs.id) : undefined;
   if (mountedEntryId) {
-    hooks?.registerGutterSlot(mountedEntryId, {
+    hooks.registerGutterSlot(mountedEntryId, {
       entry: entryFromNode(node),
       entryElement: dom,
       slotElement: gutterSlot,
@@ -3018,12 +3425,15 @@ function createEntryNodeView(
     dom,
     contentDOM,
     update(updatedNode, updatedDecorations) {
-      if (updatedNode.type !== entrySchema.nodes.entry) {
+      if (
+        updatedNode.type !== entrySchema.nodes.entry ||
+        (updatedNode.attrs.key != null) !== locked
+      ) {
         return false;
       }
 
       const disabled = Boolean(updatedNode.attrs.disabled);
-      applyEntryDecorationAttrs(dom, disabled, updatedDecorations);
+      drawDecorations(disabled, updatedDecorations);
       applyEntryDatasetAttrs(updatedNode);
       toggle.checked = !disabled;
 
@@ -3032,13 +3442,13 @@ function createEntryNodeView(
         : undefined;
 
       if (mountedEntryId && mountedEntryId !== nextEntryId) {
-        hooks?.unregisterGutterSlot(mountedEntryId, gutterSlot);
+        hooks.unregisterGutterSlot(mountedEntryId, gutterSlot);
         mountedEntryId = undefined;
       }
 
       if (nextEntryId) {
         mountedEntryId = nextEntryId;
-        hooks?.registerGutterSlot(nextEntryId, {
+        hooks.registerGutterSlot(nextEntryId, {
           entry: entryFromNode(updatedNode),
           entryElement: dom,
           slotElement: gutterSlot,
@@ -3047,9 +3457,16 @@ function createEntryNodeView(
 
       return true;
     },
+    // Everything but the text is drawn here, so its changes are not edits.
+    ignoreMutation(mutation) {
+      return mutation.type === 'selection'
+        ? false
+        : !contentDOM.contains(mutation.target) ||
+            (mutation.type === 'attributes' && mutation.target === contentDOM);
+    },
     destroy() {
       if (mountedEntryId) {
-        hooks?.unregisterGutterSlot(mountedEntryId, gutterSlot);
+        hooks.unregisterGutterSlot(mountedEntryId, gutterSlot);
       }
     },
   };
@@ -3141,7 +3558,7 @@ function buildSchemaDetailNodes(descriptor: SchemaDescriptor): HTMLElement[] {
 }
 
 function entryFromNode(node: ProseMirrorNode): Entry {
-  const entry = parseEntryNodeText(entryNodeToText(node));
+  const entry = entryText(node);
 
   if (node.attrs.id) {
     entry.id = String(node.attrs.id);
@@ -3156,6 +3573,123 @@ function entryFromNode(node: ProseMirrorNode): Entry {
   }
 
   return entry;
+}
+
+/** Copied entries get new ids and orders where they land, so no two entries share one. */
+function unstampSlice(slice: Slice): Slice {
+  const nodes: ProseMirrorNode[] = [];
+
+  slice.content.forEach((node) => {
+    if (node.type !== entrySchema.nodes.entry) {
+      nodes.push(node);
+      return;
+    }
+
+    const content = node.attrs.key == null
+      ? node.content
+      : Fragment.fromArray(entryTextToContent(`${node.attrs.key}:`)).append(node.content);
+    nodes.push(
+      entrySchema.nodes.entry.create({ disabled: node.attrs.disabled }, content),
+    );
+  });
+
+  return new Slice(Fragment.fromArray(nodes), slice.openStart, slice.openEnd);
+}
+
+/** One entry per line. In `key: value`, the space after the colon is for reading, not part of the value. */
+function linesToSlice(text: string, startsInValue: boolean): Slice {
+  const lines = text.split(/\n+/).filter((line, index) => line || index === 0);
+  const nodes = lines.map((line, index) => entrySchema.nodes.entry.create(
+    null,
+    entryTextToContent(
+      index === 0 && startsInValue ? line : line.replace(/^([^:]+): /, '$1:'),
+    ),
+  ));
+
+  return new Slice(Fragment.fromArray(nodes), 1, 1);
+}
+
+/** Copied text as it looks: `key: value` for whole entries, or just the text within one. */
+function sliceToText(slice: Slice): string {
+  if (slice.content.childCount <= 1) {
+    return slice.content.firstChild ? entryNodeToText(slice.content.firstChild) : '';
+  }
+
+  const lines: string[] = [];
+
+  slice.content.forEach((node) => {
+    const { key, value, valueStart } = entryParts(node);
+    lines.push(valueStart === -1 ? key : `${key}: ${value}`);
+  });
+
+  return lines.join('\n');
+}
+
+/** Text to paste into one value. Only multi-line values keep line breaks. */
+function cleanPastedValue(text: string, descriptor: SchemaDescriptor | undefined): string {
+  if (keepsLines(descriptor) || descriptor?.type === 'any') {
+    return text;
+  }
+
+  const line = text.replace(/^\n+|\n+$/g, '').replace(/\s*\n\s*/g, ' ');
+
+  return descriptor?.type && descriptor.type !== 'string' ? line.trim() : line;
+}
+
+function keepsLines(descriptor: SchemaDescriptor | undefined): boolean {
+  return descriptor?.multiline === true || descriptor?.type === 'json';
+}
+
+/** Whether both documents have the same locked entries in the same order. */
+function hasSameKeys(left: ProseMirrorNode, right: ProseMirrorNode): boolean {
+  if (left.childCount !== right.childCount) {
+    return false;
+  }
+
+  for (let index = 0; index < left.childCount; index++) {
+    if (left.child(index).attrs.key !== right.child(index).attrs.key) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Changes only the part of the document that differs, so the selection, a
+ * running composition, and the undo history of other entries survive.
+ */
+function replaceDifference(state: EditorState, next: ProseMirrorNode): Transaction {
+  const transaction = state.tr;
+  const start = state.doc.content.findDiffStart(next.content);
+  const end = state.doc.content.findDiffEnd(next.content);
+
+  if (start != null && end) {
+    const overlap = Math.max(0, start - Math.min(end.a, end.b));
+    transaction.replace(
+      start,
+      end.a + overlap,
+      next.slice(start, end.b + overlap),
+    );
+  }
+
+  if (transaction.doc.eq(next)) {
+    return transaction;
+  }
+
+  const whole = state.tr.replaceWith(0, state.doc.content.size, next.content);
+  restoreEntryCursor(whole, captureEntryCursor(state));
+  return whole;
+}
+
+const editorsByElement = new WeakMap<Element, EntryEditor>();
+
+const CONTROLS = 'a[href], button, input, select, textarea, [tabindex], .ProseMirror';
+
+/** A place where Tab stops: an entry's text, or a control in it. */
+interface TabStop {
+  index: number;
+  control: HTMLElement | null;
 }
 
 function captureEntryCursor(state: EditorState): EntryCursorSnapshot | undefined {
@@ -3208,11 +3742,9 @@ function getEntrySelectionSnapshot(
     return null;
   }
 
-  const text = node.textContent;
-  const { key } = parseEntryText(text);
-  const colonIndex = text.indexOf(':');
+  const { key, valueStart } = entryParts(node);
   const offset = Math.max(0, $from.pos - $from.start(depth));
-  const field: 'key' | 'value' = colonIndex === -1 || offset <= colonIndex
+  const field: 'key' | 'value' = valueStart === -1 || offset < valueStart
     ? 'key'
     : 'value';
 
@@ -3257,6 +3789,14 @@ function nextEntryOrder(
   return undefined;
 }
 
+function canTabTo(control: HTMLElement): boolean {
+  return (
+    !control.matches(':disabled') &&
+    control.closest('[hidden]') === null &&
+    (control.tabIndex >= 0 || control.classList.contains('ProseMirror'))
+  );
+}
+
 export class EntryEditor extends EventTarget {
   private readonly container: HTMLElement;
   private readonly schemaRef: { current: SchemaDescriptorMap };
@@ -3265,7 +3805,12 @@ export class EntryEditor extends EventTarget {
   private readonly tooltip: HTMLDivElement;
   private readonly handleMouseOver: (event: MouseEvent) => void;
   private readonly handleMouseOut: (event: MouseEvent) => void;
-  private suppressNextInput = false;
+  private readonly context: EditorContext;
+  private readonly widgets: WidgetInstanceController;
+  private readonly lockKeys: boolean;
+  private ariaLabel: string | undefined;
+  private pointerIsDown = false;
+  private lastInput = '';
   private gutterContent = new Map<string, HTMLElement>();
   private entryGutterSlots = new Map<string, EntryGutterSlotBinding>();
   private lastSelectionSignature: string | null = null;
@@ -3280,6 +3825,19 @@ export class EntryEditor extends EventTarget {
     this.onChangeRef = { current: options.onChange ?? options.onSave };
     this.stamper = new EntryStamper(options.idGenerator);
 
+    this.lockKeys = options.lockKeys === true;
+    this.ariaLabel = options.ariaLabel;
+    this.context = {
+      readOnly: options.readOnly === true,
+      lockKeys: this.lockKeys,
+      unknown: options.unknown,
+      markers: {},
+      resolveValue:
+        options.resolveValue ??
+        ((entry, descriptor) => parseValue(entry.value, descriptor)),
+    };
+    this.widgets = new WidgetInstanceController(this.context);
+
     container.classList.add('informe-entry-editor');
 
     if (options.className) {
@@ -3289,24 +3847,50 @@ export class EntryEditor extends EventTarget {
     }
 
     const state = EditorState.create({
-      doc: entriesToDoc(this.stamper.stampEntries(options.entries ?? [])),
+      doc: entriesToDoc(this.stamper.stampEntries(options.entries ?? []), this.lockKeys),
       plugins: [
         schemaValueTypeaheadPlugin(this.schemaRef),
-        history(),
-        schemaHintsPlugin(this.schemaRef),
+        ...(options.history === false ? [] : [history()]),
+        schemaHintsPlugin(this.schemaRef, this.context, this.widgets),
         focusedEntryPlugin(),
         schemaKeyTypeaheadPlugin(this.schemaRef),
         keymap({
-          'Shift-Enter': insertValueNewline,
-          Enter: insertEntry,
-          Backspace: backspaceCommand,
-          Delete: deleteNonEmptySelection,
-          'Mod-/': toggleDisabled,
-          'Cmd-Enter': toggleDisabled,
-          'Mod-Enter': toggleDisabled,
-          'Mod-z': undo,
-          'Mod-Shift-z': redo,
-          'Mod-y': redo,
+          'Shift-Enter': (state, dispatch) =>
+            this.takesNoLineBreak(state) || insertValueNewline(state, dispatch),
+          Enter: (state, dispatch) => this.handleEnter(state, dispatch),
+          Backspace: (state, dispatch) => this.handleBackspace(state, dispatch),
+          'Alt-Backspace': (state, dispatch) => this.handleWordBackspace(state, dispatch),
+          'Ctrl-Backspace': (state, dispatch) => this.handleWordBackspace(state, dispatch),
+          'Cmd-Backspace': (state, dispatch) => this.handleLineBackspace(state, dispatch),
+          Delete: (state, dispatch) => this.handleDelete(state, dispatch),
+          'Mod-a': (state, dispatch) => this.selectValue(state, dispatch),
+          'Mod-/': (state, dispatch) => this.toggleEntry(state, dispatch),
+          'Cmd-Enter': (state, dispatch) => this.toggleEntry(state, dispatch),
+          'Mod-Enter': (state, dispatch) => this.toggleEntry(state, dispatch),
+          ...(options.history === false
+            ? {}
+            : { 'Mod-z': undo, 'Mod-Shift-z': redo, 'Mod-y': redo }),
+        }),
+        new Plugin({
+          filterTransaction: (transaction, state) =>
+            !this.lockKeys ||
+            !transaction.docChanged ||
+            transaction.getMeta(replaceEntriesKey) === true ||
+            hasSameKeys(state.doc, transaction.doc),
+          props: {
+            handleTextInput: (editorView, _from, _to, text) =>
+              this.handleTextInput(editorView.state, text),
+            handlePaste: (editorView, event) => this.handlePaste(editorView, event),
+            handleTripleClick: (editorView, position) => this.selectClicked(editorView, position),
+            transformPasted: unstampSlice,
+            clipboardTextSerializer: sliceToText,
+            handleDOMEvents: {
+              focus: () => {
+                this.redirectFocus();
+                return false;
+              },
+            },
+          },
         }),
       ],
     });
@@ -3314,6 +3898,8 @@ export class EntryEditor extends EventTarget {
     let view!: EditorView;
     view = new EditorView(container, {
       state,
+      editable: () => !this.context.readOnly,
+      attributes: (current) => this.rootAttributes(current),
       nodeViews: {
         entry: (node, entryView, getPosition, decorations) => (
           createEntryNodeView(
@@ -3322,6 +3908,7 @@ export class EntryEditor extends EventTarget {
             getPosition,
             decorations,
             {
+              isReadOnly: () => this.context.readOnly || this.lockKeys,
               registerGutterSlot: (entryId, binding) => {
                 this.entryGutterSlots.set(entryId, binding);
                 this.renderGutterSlot(entryId);
@@ -3377,16 +3964,17 @@ export class EntryEditor extends EventTarget {
 
         view.updateState(nextState);
 
-        if (transaction.docChanged && !this.suppressNextInput) {
+        if (transaction.docChanged && transaction.getMeta(replaceEntriesKey) !== true) {
           this.emitMutation(previousEntries ?? []);
         }
 
         this.emitSelectionChange();
-
-        this.suppressNextInput = false;
       },
     });
     this.view = view;
+    editorsByElement.set(view.dom, this);
+    container.addEventListener('keydown', this.handleContainerKeyDown);
+    container.addEventListener('pointerdown', this.handlePointerDown, true);
 
     this.tooltip = document.createElement('div');
     this.tooltip.className = 'informe-schema-tooltip';
@@ -3394,7 +3982,7 @@ export class EntryEditor extends EventTarget {
 
     this.handleMouseOver = (event) => {
       const target = (event.target as HTMLElement).closest?.(
-        '.informe-entry-key',
+        '.informe-entry-key, .informe-entry-label',
       ) as HTMLElement | null;
 
       if (target && this.container.contains(target)) {
@@ -3404,7 +3992,7 @@ export class EntryEditor extends EventTarget {
 
     this.handleMouseOut = (event) => {
       const related = (event.relatedTarget as HTMLElement | null)?.closest?.(
-        '.informe-entry-key',
+        '.informe-entry-key, .informe-entry-label',
       );
 
       if (!related) {
@@ -3421,21 +4009,49 @@ export class EntryEditor extends EventTarget {
   }
 
   setEntries(entries: readonly Entry[], options: { emitInput?: boolean } = {}): void {
-    const nextDoc = entriesToDoc(this.stamper.stampEntries(entries));
+    const nextDoc = entriesToDoc(this.stamper.stampEntries(entries), this.lockKeys);
 
     if (nextDoc.eq(this.view.state.doc)) {
       return;
     }
 
-    const transaction = this.view.state.tr.replaceWith(
-      0,
-      this.view.state.doc.content.size,
-      nextDoc.content,
-    );
+    const transaction = replaceDifference(this.view.state, nextDoc);
     transaction.setMeta('addToHistory', false);
-    restoreEntryCursor(transaction, captureEntryCursor(this.view.state));
-    this.suppressNextInput = options.emitInput === false;
+
+    if (options.emitInput === false) {
+      transaction.setMeta(replaceEntriesKey, true);
+    }
+
     this.view.dispatch(transaction);
+  }
+
+  /** Entries whose text can't be used, in document order. */
+  getErrors(): EntryError[] {
+    return this.findErrors(this.view.state.doc);
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    if (this.context.readOnly === readOnly) {
+      return;
+    }
+
+    this.context.readOnly = readOnly;
+    this.redraw();
+  }
+
+  /** Dots next to the names of fields, by key. */
+  setMarkers(markers: Record<string, readonly InformeMarker[]>): void {
+    if (JSON.stringify(markers) === JSON.stringify(this.context.markers)) {
+      return;
+    }
+
+    this.context.markers = markers;
+    this.redraw();
+  }
+
+  /** Read every value again, after what `resolveValue` returns has changed. */
+  redraw(): void {
+    this.view.dispatch(this.view.state.tr.setMeta(schemaHintsKey, true));
   }
 
   setSchema(schema: SchemaDescriptorMap): void {
@@ -3451,6 +4067,15 @@ export class EntryEditor extends EventTarget {
     if ('idGenerator' in options) {
       this.stamper = new EntryStamper(options.idGenerator);
       this.setEntries(this.getEntries());
+    }
+
+    if ('ariaLabel' in options) {
+      this.ariaLabel = options.ariaLabel;
+      this.redraw();
+    }
+
+    if (options.readOnly != null) {
+      this.setReadOnly(options.readOnly);
     }
 
     if (options.schema) {
@@ -3559,6 +4184,8 @@ export class EntryEditor extends EventTarget {
   }
 
   destroy(): void {
+    this.container.removeEventListener('keydown', this.handleContainerKeyDown);
+    this.container.removeEventListener('pointerdown', this.handlePointerDown, true);
     this.container.removeEventListener('mouseover', this.handleMouseOver);
     this.container.removeEventListener('mouseout', this.handleMouseOut);
     this.hideTooltip();
@@ -3567,6 +4194,465 @@ export class EntryEditor extends EventTarget {
     this.gutterContent.clear();
 
     this.view.destroy();
+  }
+
+  /** Moves to the first or last stop, as when Tab enters a form. */
+  enter(direction: 1 | -1): void {
+    const stop = this.tabStops().at(direction === 1 ? 0 : -1);
+
+    if (stop) {
+      this.goToStop(stop, direction);
+    } else {
+      this.focus();
+    }
+  }
+
+  private descriptorFor(key: string): SchemaDescriptor | undefined {
+    return Object.hasOwn(this.schemaRef.current, key)
+      ? this.schemaRef.current[key]
+      : this.context.unknown;
+  }
+
+  private findErrors(doc: ProseMirrorNode): EntryError[] {
+    const errors: EntryError[] = [];
+
+    doc.forEach((node) => {
+      const { key, value, valueStart } = entryParts(node);
+      const id = node.attrs.id ? String(node.attrs.id) : '';
+
+      if (node.attrs.disabled || !key || valueStart === -1) {
+        return;
+      }
+
+      const message =
+        entryError(node, this.descriptorFor(key), this.context) ??
+        this.widgets.errorFor(id);
+
+      if (message) {
+        errors.push({ id, key, text: value, message });
+      }
+    });
+
+    return errors;
+  }
+
+  private rootAttributes(state: EditorState): Record<string, string> {
+    return {
+      role: 'textbox',
+      'aria-multiline': 'true',
+      ...(this.ariaLabel ? { 'aria-label': this.ariaLabel } : {}),
+      ...(this.context.readOnly ? { 'aria-readonly': 'true', tabindex: '0' } : {}),
+      ...(this.findErrors(state.doc).length > 0 ? { 'aria-invalid': 'true' } : {}),
+    };
+  }
+
+  /** The text at the caret belongs to a widget, or to several locked entries at once. */
+  private isTextLocked(state: EditorState): boolean {
+    const entry = entryAt(state.selection.$from);
+
+    if (!entry) {
+      return this.lockKeys;
+    }
+
+    return (
+      (entry.parts.locked && spansEntries(state.selection)) ||
+      (isReplaced(this.descriptorFor(entry.parts.key)) &&
+        entry.parts.valueStart !== -1 &&
+        state.selection.$from.parentOffset >= entry.parts.valueStart)
+    );
+  }
+
+  private takesNoLineBreak(state: EditorState): boolean {
+    const entry = entryAt(state.selection.$from);
+
+    if (!entry?.parts.locked) {
+      return false;
+    }
+
+    const type = this.descriptorFor(entry.parts.key)?.type ?? 'string';
+
+    return spansEntries(state.selection) || !['string', 'json', 'any'].includes(type);
+  }
+
+  private handleEnter(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    const entry = entryAt(state.selection.$from);
+
+    if (!entry) {
+      return false;
+    }
+
+    const { locked, text, valueStart, key } = entry.parts;
+    const { parentOffset } = state.selection.$from;
+    const isInValue = valueStart !== -1 && parentOffset >= valueStart;
+
+    if (locked && spansEntries(state.selection)) {
+      return true;
+    }
+
+    // In a free entry, Enter after the value still starts the next entry.
+    if (
+      keepsLines(this.descriptorFor(key)) &&
+      isInValue &&
+      (locked || parentOffset < text.length)
+    ) {
+      dispatch?.(insertIndentedNewline(state));
+      return true;
+    }
+
+    if (locked) {
+      this.moveStop(1, null);
+      return true;
+    }
+
+    return insertEntry(state, dispatch);
+  }
+
+  private handleBackspace(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    if (!state.selection.empty) {
+      dispatch?.(deleteSelectedText(state, this.schemaRef.current).scrollIntoView());
+      return true;
+    }
+
+    const entry = entryAt(state.selection.$from);
+    const { parentOffset } = state.selection.$from;
+
+    if (entry?.parts.locked) {
+      return parentOffset === 0;
+    }
+
+    if (entry && parentOffset > entry.parts.valueStart && this.isTextLocked(state)) {
+      return true;
+    }
+
+    return backspaceCommand(state, dispatch);
+  }
+
+  /** The browser would delete past the start of the value, into the key. */
+  private handleWordBackspace(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    const entry = entryAt(state.selection.$from);
+    const { parentOffset } = state.selection.$from;
+
+    return state.selection.empty &&
+      (parentOffset === 0 || parentOffset === entry?.parts.valueStart)
+      ? this.handleBackspace(state, dispatch)
+      : false;
+  }
+
+  private handleLineBackspace(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    const entry = entryAt(state.selection.$from);
+    const { parentOffset, pos } = state.selection.$from;
+
+    if (!entry || !state.selection.empty) {
+      return this.handleBackspace(state, dispatch);
+    }
+
+    const { text, valueStart } = entry.parts;
+    const lineStart = text.lastIndexOf('\n', parentOffset - 1) + 1;
+    const start = parentOffset >= valueStart ? Math.max(lineStart, valueStart) : 0;
+
+    if (start === parentOffset || parentOffset === 0) {
+      return this.handleBackspace(state, dispatch);
+    }
+
+    dispatch?.(state.tr.delete(pos - parentOffset + start, pos).scrollIntoView());
+    return true;
+  }
+
+  private handleDelete(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    if (!state.selection.empty) {
+      return this.handleBackspace(state, dispatch);
+    }
+
+    const entry = entryAt(state.selection.$from);
+
+    if (this.isTextLocked(state)) {
+      return true;
+    }
+
+    return entry?.parts.locked
+      ? state.selection.$from.parentOffset === entry.parts.text.length
+      : joinWithNextEntry(state, dispatch);
+  }
+
+  /** A locked entry is a field of its own, so select all stays in it. */
+  private selectValue(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    const { $from } = state.selection;
+
+    if (!entryAt($from)?.parts.locked) {
+      return false;
+    }
+
+    const value = valueSelection(state.doc, $from.before());
+
+    if (value) {
+      dispatch?.(state.tr.setSelection(value));
+    }
+
+    return true;
+  }
+
+  private handleTextInput(state: EditorState, text: string): boolean {
+    if (this.isTextLocked(state)) {
+      return true;
+    }
+
+    // People type "key: value". The editor already shows that space, so it isn't part of the value.
+    const isSpaceAfterSeparator = text === ' ' && this.lastInput === ':';
+    this.lastInput = text;
+    const entry = entryAt(state.selection.$from);
+
+    return (
+      isSpaceAfterSeparator &&
+      entry?.parts.value === '' &&
+      state.selection.$from.parentOffset === entry.parts.valueStart
+    );
+  }
+
+  private toggleEntry(state: EditorState, dispatch?: EditorView['dispatch']): boolean {
+    return this.lockKeys || toggleDisabled(state, dispatch);
+  }
+
+  /** A native triple click also takes the start of the next entry, so typing would join the two. */
+  private selectClicked(view: EditorView, position: number): boolean {
+    const entry = entryAt(view.state.doc.resolve(position));
+
+    if (!entry) {
+      return false;
+    }
+
+    const { start, parts } = entry;
+    const isInValue = parts.valueStart !== -1 && position - start >= parts.valueStart;
+    const from = isInValue ? start + parts.valueStart : start;
+    const to = isInValue || parts.valueStart === -1
+      ? start + parts.text.length
+      : start + parts.valueStart - 1;
+    view.dispatch(
+      view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)),
+    );
+    return true;
+  }
+
+  private handlePaste(view: EditorView, event: ClipboardEvent): boolean {
+    const { state } = view;
+    const entry = entryAt(state.selection.$from);
+    const text = (event.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n');
+
+    if (!entry || this.isTextLocked(state)) {
+      return this.isTextLocked(state);
+    }
+
+    const { locked, key, valueStart } = entry.parts;
+    const descriptor = this.descriptorFor(key);
+    const isInValue = valueStart !== -1 && state.selection.$from.parentOffset >= valueStart;
+
+    // Entries copied from an editor keep their line breaks and state in the HTML.
+    if (!locked && event.clipboardData?.getData('text/html').includes('data-pm-slice')) {
+      return false;
+    }
+
+    if (locked || (isInValue && (keepsLines(descriptor) || !text.includes('\n')))) {
+      view.dispatch(insertValueText(state, cleanPastedValue(text, descriptor)));
+      return true;
+    }
+
+    view.dispatch(
+      state.tr.replaceSelection(linesToSlice(text, isInValue)).scrollIntoView(),
+    );
+    return true;
+  }
+
+  private readonly handlePointerDown = (): void => {
+    this.pointerIsDown = true;
+    window.addEventListener('pointerup', this.handlePointerUp, { once: true });
+    window.addEventListener('pointercancel', this.handlePointerUp, { once: true });
+  };
+
+  private readonly handlePointerUp = (): void => {
+    this.pointerIsDown = false;
+  };
+
+  /** Focus from the keyboard goes to the widget when the caret is in an entry without text. */
+  private redirectFocus(): void {
+    const { $from } = this.view.state.selection;
+    const entry = entryAt($from);
+
+    if (
+      this.pointerIsDown ||
+      !entry?.parts.locked ||
+      !isReplaced(this.descriptorFor(entry.parts.key))
+    ) {
+      return;
+    }
+
+    const index = $from.index(0);
+    this.tabStops().find((stop) => stop.index === index)?.control?.focus();
+  }
+
+  /** Runs after the text and the widgets have seen the key. */
+  private readonly handleContainerKeyDown = (event: KeyboardEvent): void => {
+    if (event.isComposing || this.context.readOnly) {
+      return;
+    }
+
+    if (event.target !== this.view.dom && this.undoFromWidget(event)) {
+      event.preventDefault();
+      return;
+    }
+
+    if (
+      event.key !== 'Tab' ||
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
+      return;
+    }
+
+    if (this.moveStop(event.shiftKey ? -1 : 1, event.target as Node)) {
+      event.preventDefault();
+    } else if (!this.container.parentElement?.closest('.informe-entry-editor')) {
+      this.letFocusLeave();
+    }
+  };
+
+  /**
+   * A widget's own controls have no undo that knows about the entry. This is
+   * so for a nested editor too, which also stops the browser's undo.
+   */
+  private undoFromWidget(event: KeyboardEvent): boolean {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) {
+      return false;
+    }
+
+    const key = event.key.toLowerCase();
+    const command = key === 'z' ? (event.shiftKey ? redo : undo) : key === 'y' ? redo : undefined;
+
+    return command?.(this.view.state, this.view.dispatch) ?? false;
+  }
+
+  private tabStops(): TabStop[] {
+    const stops: TabStop[] = [];
+
+    for (const [index, element] of [...this.view.dom.children].entries()) {
+      const node = this.view.state.doc.maybeChild(index);
+
+      if (!node) {
+        break;
+      }
+
+      const { key, locked } = entryParts(node);
+
+      if (!locked || !isReplaced(this.descriptorFor(key))) {
+        stops.push({ index, control: null });
+      }
+
+      for (const control of element.querySelectorAll<HTMLElement>(CONTROLS)) {
+        // A nested editor is one stop here. It moves between its own.
+        if (control.parentElement?.closest('.ProseMirror') === this.view.dom && canTabTo(control)) {
+          stops.push({ index, control });
+        }
+      }
+    }
+
+    return stops;
+  }
+
+  /** Moves from the entry or control that has focus to the next one. False at the end. */
+  private moveStop(direction: 1 | -1, target: Node | null): boolean {
+    const stops = this.tabStops();
+    const { $from } = this.view.state.selection;
+    const index = $from.index(0);
+    const isInText = target === null || target === this.view.dom;
+    const entry = entryAt($from);
+
+    if (
+      isInText &&
+      direction === 1 &&
+      entry &&
+      $from.parentOffset < entry.parts.valueStart &&
+      !isReplaced(this.descriptorFor(entry.parts.key))
+    ) {
+      this.goToStop({ index, control: null }, direction);
+      return true;
+    }
+
+    const current = stops.findIndex((stop) =>
+      isInText
+        ? stop.index === index && stop.control === null
+        : stop.control?.contains(target),
+    );
+    const next = current === -1 ? undefined : stops[current + direction];
+
+    if (!next) {
+      return false;
+    }
+
+    this.goToStop(next, direction);
+    return true;
+  }
+
+  private goToStop({ index, control }: TabStop, direction: 1 | -1): void {
+    if (control) {
+      const nested = editorsByElement.get(control);
+
+      if (nested) {
+        nested.enter(direction);
+        return;
+      }
+
+      control.focus();
+
+      if (control instanceof HTMLInputElement && /^(text|number|search|url)$/.test(control.type)) {
+        control.select();
+      }
+
+      return;
+    }
+
+    const { doc } = this.view.state;
+    let offset = 0;
+
+    for (let child = 0; child < index; child++) {
+      offset += doc.child(child).nodeSize;
+    }
+
+    const parts = entryParts(doc.child(index));
+    const selection = isReplaced(this.descriptorFor(parts.key))
+      ? TextSelection.create(doc, offset + 1, offset + Math.max(1, parts.valueStart))
+      : valueSelection(doc, offset);
+
+    if (selection) {
+      this.view.dispatch(this.view.state.tr.setSelection(selection).scrollIntoView());
+    }
+
+    this.view.focus();
+  }
+
+  /**
+   * The controls are inside the text's element, so the browser's own Tab
+   * would go back to the first of them. It skips them while they are not
+   * tabbable, which lasts until its Tab is done.
+   */
+  private letFocusLeave(): void {
+    const elements = [
+      this.view.dom,
+      ...this.view.dom.querySelectorAll<HTMLElement>(CONTROLS),
+    ].map((element) => ({ element, tabindex: element.getAttribute('tabindex') }));
+
+    for (const { element } of elements) {
+      element.setAttribute('tabindex', '-1');
+    }
+
+    setTimeout(() => {
+      for (const { element, tabindex } of elements) {
+        if (tabindex === null) {
+          element.removeAttribute('tabindex');
+        } else {
+          element.setAttribute('tabindex', tabindex);
+        }
+      }
+    });
   }
 
   private emitSelectionChange(): void {
@@ -3732,14 +4818,20 @@ export class EntryEditor extends EventTarget {
   }
 
   private showTooltip(target: HTMLElement): void {
-    const key = target.textContent?.trim();
+    const entryElement = target.closest('.informe-entry');
+    const index = entryElement ? [...this.view.dom.children].indexOf(entryElement) : -1;
+    const node = index === -1 ? null : this.view.state.doc.maybeChild(index);
 
-    if (!key) {
+    if (!node) {
       return;
     }
 
+    const { key, locked } = entryParts(node);
     const descriptor = this.schemaRef.current[key];
-    const nodes = descriptor ? buildSchemaDetailNodes(descriptor) : [];
+    // A locked entry already shows its label.
+    const nodes = descriptor && (locked ? descriptor.description : hasTooltipContent(descriptor))
+      ? buildSchemaDetailNodes(descriptor)
+      : [];
 
     if (nodes.length === 0) {
       return;
@@ -3747,9 +4839,8 @@ export class EntryEditor extends EventTarget {
 
     const rect = target.getBoundingClientRect();
     this.tooltip.replaceChildren(...nodes);
-    this.tooltip.style.left = `${rect.left}px`;
-    this.tooltip.style.top = `${rect.bottom + 4}px`;
     this.tooltip.classList.add('informe-schema-tooltip--visible');
+    placePopup(this.tooltip, rect, this.view.dom);
   }
 
   private hideTooltip(): void {

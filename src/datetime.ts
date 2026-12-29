@@ -4,6 +4,7 @@ import {
   type InputOptionList,
 } from './input';
 import { createNativeDateWidget } from './date';
+import { isDatetime } from './value';
 
 export interface DatetimeInputOptions {
   label?: string;
@@ -47,6 +48,7 @@ const datetimeWidget = createNativeDateWidget(
   'informe-entry-widget-datetime',
   'Choose date and time',
   createDatetimeIcon,
+  isDatetime,
 );
 
 export function datetime(
