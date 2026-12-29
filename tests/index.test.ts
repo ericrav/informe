@@ -337,13 +337,13 @@ test('Enter at the start of the first entry inserts a blank entry above', () => 
     const entries = editor.getEntries()
     expect(view.state.doc.childCount).toBe(2)
     expect(view.state.doc.child(0).textContent).toBe('')
-    expect(view.state.doc.child(0).attrs.id).toBe('first')
     expect(rawEntryData(entries)).toEqual([
       {key: '', value: ''},
       {key: 'name', value: 'Bob'},
     ])
-    expect(entries[0].id).toBe('first')
-    expect(entries[1].id).not.toBe('first')
+    // The line that moved down is still the same entry.
+    expect(entries[1].id).toBe('first')
+    expect(entries[0].id).not.toBe('first')
   } finally {
     destroy()
   }

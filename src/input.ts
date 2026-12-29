@@ -94,6 +94,8 @@ export interface SchemaDescriptor {
   pattern?: string | RegExp;
   default?: unknown;
   placeholder?: string;
+  /** A quiet note after the value, for something people should know while they edit. */
+  note?: string;
   options?: InputOptionList;
   /** Blank text is null. */
   nullable?: boolean;

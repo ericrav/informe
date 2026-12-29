@@ -1,4 +1,4 @@
-import {AllSelection, TextSelection} from 'prosemirror-state'
+import {TextSelection} from 'prosemirror-state'
 import type {EditorView} from 'prosemirror-view'
 import {afterEach, beforeAll, expect, test, vi} from 'vitest'
 import {
@@ -42,7 +42,7 @@ interface MountedForm {
   values: () => Record<string, unknown>
 }
 
-function mountForm(fields: InformeFieldMap, options: InformeOptions = {lockKeys: true}): MountedForm {
+function mountForm(fields: InformeFieldMap, options: InformeOptions = {}): MountedForm {
   const container = document.createElement('div')
   document.body.append(container)
   const informe = new Informe(fields, options).mount(container)
@@ -145,20 +145,9 @@ test('blank text is null only for a nullable field', () => {
   expect(parseValue('', {type: 'number'})).toEqual({value: undefined})
 })
 
-test('locked keys show each field once, in order, with its label', () => {
-  const {container, informe} = mountForm({
-    title: input({label: 'Title', placeholder: 'Untitled'}),
-    'odd: key': input({type: 'number'}),
-  })
-  informe.setValues({'odd: key': 3})
-  expect([...container.querySelectorAll('.informe-entry-label-text')].map((label) => label.textContent)).toEqual(['Title', 'odd: key'])
-  expect(informe.get('odd: key')).toBe(3)
-  expect(container.querySelector<HTMLElement>('.informe-entry--blank .informe-entry-content')?.dataset.placeholder).toBe('Untitled')
-})
-
 test('loading values fires no events, and untouched values come back exactly', () => {
   const {informe, view, values} = mountForm({
-    count: input({type: 'number'}), title: input({}), extra: input({type: 'any'}),
+    count: input({type: 'number'}), title: input({nullable: true}), extra: input({type: 'any'}),
   })
   const onInput = vi.fn()
   informe.addEventListener('input', onInput)
@@ -173,9 +162,9 @@ test('loading values fires no events, and untouched values come back exactly', (
 })
 
 test('values that come back from a change leave the text as it was typed', () => {
-  const {informe, view} = mountForm({count: input({type: 'number'})})
+  const {informe, view} = mountForm({count: 1})
   placeCaret(view, 0)
-  type(view, '1.')
+  type(view, '.')
   informe.setValues({count: 1})
   expect(informe.rawEntries()[0].value).toBe('1.')
 })
@@ -186,7 +175,7 @@ test('text with an error is reported, stays, and goes on reset', () => {
   placeCaret(view, 0)
   type(view, 'x')
   expect(values().count).toBeUndefined()
-  expect(informe.errors()).toEqual([{id: '1', key: 'count', text: '5x', message: 'Enter a number'}])
+  expect(informe.errors()).toMatchObject([{key: 'count', text: '5x', message: 'Enter a number'}])
   expect(view.dom.getAttribute('aria-invalid')).toBe('true')
   expect(container.querySelector('.informe-entry-error')?.textContent).toBe('Enter a number')
   informe.setValues({count: 5, title: 'a'})
@@ -208,47 +197,8 @@ test('an outside change keeps undo, the caret, and a selection in another entry'
   expect(values()).toEqual({a: 'one', b: 'changed'})
 })
 
-test('locked entries can not be split, joined, removed, or turned off', () => {
-  const {view, values} = mountForm({a: 'one', b: 'two'})
-  placeCaret(view, 0)
-  press(view, 'Enter')
-  placeCaret(view, 1, 0)
-  expect(press(view, 'Backspace').defaultPrevented).toBe(true)
-  placeCaret(view, 0)
-  expect(press(view, 'Delete').defaultPrevented).toBe(true)
-  press(view, '/', {ctrlKey: true})
-  paste(view, 'x\ny\n')
-  view.dispatch(view.state.tr.delete(0, view.state.doc.child(0).nodeSize))
-  expect(values()).toEqual({a: 'onex y', b: 'two'})
-})
-
-test('deleting a selection over locked entries clears their text and keeps the entries', () => {
-  const {view, values} = mountForm({a: 'one', b: 'two', c: checkbox({default: true})})
-  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 3, 8)))
-  press(view, 'Backspace')
-  expect(values()).toEqual({a: 'on', b: 'o', c: true})
-  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1, 6)))
-  type(view, 'x')
-  expect(values()).toEqual({a: 'on', b: 'o', c: true})
-})
-
-test('Enter adds a line in a multi-line value, with the indent of JSON, and moves on from others', () => {
-  const {view, values} = mountForm({
-    note: input({multiline: true, default: 'a'}), data: input({type: 'json', default: {}}), last: 'z',
-  })
-  placeCaret(view, 0)
-  press(view, 'Enter')
-  type(view, 'b')
-  expect(values().note).toBe('a\nb')
-  placeCaret(view, 1, 1)
-  press(view, 'Enter')
-  type(view, '"k": 1')
-  expect(values().data).toEqual({k: 1})
-  expect(view.state.doc.child(1).textContent).toBe('{  "k": 1}')
-})
-
 test('Tab goes through text and controls, then leaves', async () => {
-  const {container, view} = mountForm({a: 'one', on: checkbox({label: 'On'}), b: 'two'})
+  const {container, view} = mountForm({a: 'one', on: checkbox({label: 'On', default: false}), b: 'two'})
   view.focus()
   placeCaret(view, 0)
   expect(press(view, 'Tab').defaultPrevented).toBe(true)
@@ -295,7 +245,7 @@ test('widgets write typed values that undo can take back, without taking focus',
 
 test('read-only stops widgets and keys, and says so', () => {
   const {container, informe, view, values} = mountForm(
-    {on: checkbox({default: false}), title: 'a'}, {lockKeys: true, readOnly: true, ariaLabel: 'Details'},
+    {on: checkbox({default: false}), title: 'a'}, {readOnly: true, ariaLabel: 'Details'},
   )
   const box = container.querySelector<HTMLInputElement>('input[type=checkbox][aria-label=on]')!
   expect(box.disabled).toBe(true)
@@ -311,7 +261,7 @@ test('markers name themselves', () => {
   const {container, informe} = mountForm({a: 'one', b: 'two'})
   informe.setMarkers({b: [{name: 'edited', label: 'Edited'}]})
   const markers = [...container.querySelectorAll<HTMLElement>('.informe-marker')]
-  expect(markers.map((marker) => [marker.closest('.informe-entry')?.querySelector('.informe-entry-label-text')?.textContent, marker.dataset.marker, marker.getAttribute('aria-label')])).toEqual([['b', 'edited', 'Edited']])
+  expect(markers.map((marker) => [marker.closest('.informe-entry')?.querySelector('.informe-entry-key')?.textContent, marker.dataset.marker, marker.getAttribute('aria-label')])).toEqual([['b', 'edited', 'Edited']])
 })
 
 test('a custom widget gets the label, typed values, and can report an error', () => {
@@ -440,18 +390,6 @@ test('a triple click selects the value or the key, not the next entry', () => {
   expect(view.entries()).toEqual(['a|X', 'b|two'])
 })
 
-test('pasted lines become entries with their own ids, and drop the space after the colon', () => {
-  const view = mountFree([{key: 'a', value: 'one'}, {key: '', value: ''}])
-  placeCaret(view, 1)
-  paste(view, 'b: two\nc: three')
-  expect(view.entries()).toEqual(['a|one', 'b|two', 'c|three'])
-  placeCaret(view, 2)
-  press(view, 'Enter')
-  paste(view, 'x', `<div data-pm-slice="1 1 []" class="informe-entry" data-entry-id="1">a:one</div>`)
-  const ids = view.state.doc.content.content.map((node) => node.attrs.id)
-  expect(new Set(ids).size).toBe(ids.length)
-})
-
 test('Tab goes from the key to the value, then to the next value', () => {
   const view = mountFree([{key: 'a', value: 'one'}, {key: 'b', value: 'two'}])
   view.focus()
@@ -464,7 +402,7 @@ test('Tab goes from the key to the value, then to the next value', () => {
 })
 
 test('a color or date widget has a control that Tab reaches', () => {
-  const {container} = mountForm({tint: color({label: 'Tint', default: '#aabbcc'}), day: date({label: 'Day'})})
+  const {container} = mountForm({tint: color({label: 'Tint', default: '#aabbcc'}), day: date({label: 'Day', default: '2026-01-31'})})
   expect(container.querySelector<HTMLInputElement>('input[type=color]')!.tabIndex).toBe(0)
   expect(container.querySelector('button[aria-label="Choose date: Day"]')).not.toBeNull()
 })
@@ -476,13 +414,236 @@ test('the space people type after a new separator is not part of the value', () 
   expect(view.entries()).toEqual(['name|Bob'])
 })
 
-test('select all stays in a locked entry, and typing over all entries does nothing', () => {
-  const {view, values} = mountForm({a: 'one', b: ''})
-  placeCaret(view, 1)
-  expect(press(view, 'a', {ctrlKey: true}).defaultPrevented).toBe(true)
+// One editable area -------------------------------------------------------------
+
+/** What a copy or cut puts on the clipboard. */
+function copy(view: EditorView, kind: 'copy' | 'cut' = 'copy'): string {
+  let copied = ''
+  const event = new Event(kind, {bubbles: true, cancelable: true})
+  Object.assign(event, {clipboardData: {clearData() {}, setData: (_: string, text: string) => { copied = text }}})
+  view.dom.dispatchEvent(event)
+  return copied
+}
+
+function selectAll(view: EditorView): void {
+  press(view, 'a', {ctrlKey: true})
+}
+
+function select(view: EditorView, from: [number, number], to: [number, number]): void {
+  const position = ([index, offset]: [number, number]) => {
+    let start = 1
+    for (let child = 0; child < index; child++) start += view.state.doc.child(child).nodeSize
+    return start + offset
+  }
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, position(from), position(to))))
+}
+
+/** Every line as `state key=value`. */
+function shown(informe: Informe): string[] {
+  return informe.lines().map(({state, key, value}) => `${state} ${key}=${JSON.stringify(value)}`)
+}
+
+const story = {
+  title: input({}), code: input({}), summary: input({multiline: true}), day: date(), on: checkbox(),
+  tags: choices({options: ['a', 'b']}), count: input({type: 'number'}), limit: input({type: 'any'}),
+  points: items(), data: input({type: 'json'}),
+}
+
+const lines = [
+  {key: 'title', value: 'Note: see https://example.com'},
+  {key: 'code', value: '0123'},
+  {key: 'code', value: '2026', disabled: true},
+  {key: 'title', value: '// not a comment', disabled: true},
+  {key: 'summary', value: 'one\n// two: 2\n three '},
+  {key: 'title', value: '"quoted"'},
+  {key: 'day', value: '2026-01-31'},
+  {key: 'on', value: false},
+  {key: 'tags', value: ['a']},
+  {key: 'count', value: 4.5},
+  {key: 'limit', value: null},
+  {key: 'limit', value: 'true'},
+  {key: 'points', value: [{label: 'x: y', value: null}]},
+  {key: 'data', value: {a: {b: ['long enough to be written over several lines', 1]}}},
+  {key: 'a:b', value: 'odd key'},
+  {key: '//c', value: 1},
+  {key: 'blank', value: ''},
+  {key: 'typing'},
+]
+
+test('a whole form copies as plain text and pastes back the same, in this editor and another', () => {
+  const options = {unknown: {type: 'any'}}
+  const {informe, view} = mountForm(story, options)
+  informe.setLines(lines)
+  const before = shown(informe)
+  selectAll(view)
+  const text = copy(view)
+  expect(text.split('\n')).toEqual([
+    'title: Note: see https://example.com',
+    'code: 0123',
+    '// code: "2026"',
+    '// title: // not a comment',
+    'summary: "one\\n// two: 2\\n three "',
+    'title: "\\"quoted\\""',
+    'day: 2026-01-31',
+    'on: false',
+    'tags: ["a"]',
+    'count: 4.5',
+    'limit:',
+    'limit: "true"',
+    'points: [{"label":"x: y","value":null}]',
+    'data: {"a":{"b":["long enough to be written over several lines",1]}}',
+    '"a:b": odd key',
+    '"//c": 1',
+    'blank: ""',
+    'typing',
+  ])
+  paste(view, text)
+  expect(shown(informe)).toEqual(before)
+
+  const other = mountForm(story, options)
+  selectAll(other.view)
+  paste(other.view, text)
+  expect(shown(other.informe)).toEqual(before)
+  expect(other.container.querySelectorAll('.informe-checkbox, .informe-choices, .informe-items')).toHaveLength(3)
+  selectAll(other.view)
+  expect(copy(other.view)).toBe(text)
+})
+
+test('cut, typing over, and deleting take the whole selection, and undo brings it back', () => {
+  const {informe, view} = mountForm({a: 'one', on: checkbox({default: true}), b: 'two'})
+  const before = shown(informe)
+  selectAll(view)
+  expect(copy(view, 'cut')).toBe('a: one\non: true\nb: two')
+  expect(shown(informe)).toEqual([])
+  press(view, 'z', {ctrlKey: true})
+  expect(shown(informe)).toEqual(before)
+  selectAll(view)
   type(view, 'x')
-  expect(values()).toEqual({a: 'one', b: 'x'})
-  view.dispatch(view.state.tr.setSelection(new AllSelection(view.state.doc)))
-  type(view, 'y')
-  expect(values()).toEqual({a: 'one', b: 'x'})
+  expect(shown(informe)).toEqual(['unfinished x=undefined'])
+  press(view, 'z', {ctrlKey: true})
+  selectAll(view)
+  press(view, 'Backspace')
+  expect(shown(informe)).toEqual([])
+  press(view, 'z', {ctrlKey: true})
+  expect(shown(informe)).toEqual(before)
+})
+
+test('deleting whole lines leaves the next line with its own id and state', () => {
+  const {informe, view} = mountForm({})
+  informe.setLines([{id: 'x', key: 'a', value: '1', disabled: true}, {id: 'y', key: 'b', value: '2'}, {id: 'z', key: 'c', value: '3'}])
+  select(view, [0, 0], [2, 0])
+  press(view, 'Backspace')
+  expect(informe.lines()).toMatchObject([{id: 'z', key: 'c', state: 'active'}])
+})
+
+test('lines paste after the caret, over a selection, or as text in a value', () => {
+  const {informe, view} = mountForm({}, {unknown: {type: 'any'}})
+  informe.setLines([{key: 'a', value: 'one'}, {key: 'b', value: 'two'}])
+  placeCaret(view, 0)
+  paste(view, '// a: 3\nc: 4\n')
+  expect(shown(informe)).toEqual(['active a="one"', 'disabled a=3', 'active c=4', 'active b="two"'])
+  placeCaret(view, 3)
+  paste(view, ' and more: text')
+  expect(informe.get('b')).toBe('two and more: text')
+  const ids = informe.lines().map(({id}) => id)
+  expect(new Set(ids).size).toBe(ids.length)
+})
+
+test('a list written over several lines is one entry', () => {
+  const {informe, view} = mountForm({points: items()})
+  paste(view, 'points: [\n  {"a": 1}\n]\nb: 2')
+  expect(shown(informe)).toEqual(['active points=[{"a":1}]', 'active b="2"'])
+})
+
+test('a pasted key without a field gets one from its value', () => {
+  const {container, informe, view} = mountForm({}, {unknown: {type: 'any'}, describeUnknown: (_key, value) => inputFor(value)})
+  paste(view, 'on: true\nday: 2026-01-31')
+  expect(informe.get('on')).toBe(true)
+  expect(container.querySelector('.informe-checkbox')).not.toBeNull()
+  expect(container.querySelector('.informe-entry-widget-date')).not.toBeNull()
+})
+
+test('the last enabled line wins, and an earlier one says that it is overridden', () => {
+  const {container, informe, view} = mountForm({a: input({type: 'number'})})
+  informe.setLines([{key: 'a', text: 'bad'}, {key: 'a', value: 2}, {key: 'a', value: 3, disabled: true}])
+  expect(informe.get('a')).toBe(2)
+  expect(shown(informe)).toEqual(['overridden a=undefined', 'active a=2', 'disabled a=3'])
+  expect(informe.errors()).toEqual([])
+  expect(container.querySelector('.informe-entry--overridden')?.textContent).toContain('overridden')
+  placeCaret(view, 1)
+  press(view, '/', {ctrlKey: true})
+  expect(informe.errors()).toMatchObject([{key: 'a', text: 'bad'}])
+})
+
+test('the toggle key turns every selected line off, then on, as one undo step', () => {
+  const {informe, view} = mountForm({a: '1', b: '2', c: '3'})
+  select(view, [0, 1], [2, 0])
+  press(view, '/', {ctrlKey: true})
+  expect(shown(informe)).toEqual(['disabled a="1"', 'disabled b="2"', 'active c="3"'])
+  press(view, '/', {ctrlKey: true})
+  expect(shown(informe).every((line) => line.startsWith('active'))).toBe(true)
+  press(view, 'z', {ctrlKey: true})
+  expect(shown(informe)[1]).toBe('disabled b="2"')
+})
+
+test('typing slashes in front of a line turns it off', () => {
+  const {informe, view} = mountForm({a: '1'})
+  placeCaret(view, 0, 0)
+  for (const character of '// ') type(view, character)
+  expect(shown(informe)).toEqual(['disabled a="1"'])
+})
+
+test('a widget line can be cleared, removed, and left by keyboard', () => {
+  const {informe, view} = mountForm({on: checkbox({default: true}), b: '2'})
+  placeCaret(view, 0, 3)
+  press(view, 'Enter')
+  type(view, 'c')
+  expect(shown(informe)).toEqual(['active on=true', 'unfinished c=undefined', 'active b="2"'])
+  placeCaret(view, 0, 3)
+  press(view, 'Backspace')
+  expect(shown(informe)[0]).toBe('active on=undefined')
+  press(view, 'Backspace')
+  expect(shown(informe)[0]).toBe('unfinished on=undefined')
+})
+
+test('joining a line to a widget line changes neither', () => {
+  const {informe, view} = mountForm({on: checkbox({default: true}), b: '2'})
+  placeCaret(view, 1, 0)
+  press(view, 'Backspace')
+  expect(shown(informe)).toEqual(['active on=true', 'active b="2"'])
+  expect(view.state.selection.$from.index(0)).toBe(0)
+})
+
+test('a key the host rejects is an error until it is off or gone', () => {
+  const {informe, view} = mountForm({a: '1'}, {checkKey: (key) => (key === 'a' ? undefined : `No field named ${key}`)})
+  placeCaret(view, 0)
+  press(view, 'Enter')
+  for (const character of 'x: 2') type(view, character)
+  expect(informe.errors()).toMatchObject([{key: 'x', message: 'No field named x'}])
+  press(view, '/', {ctrlKey: true})
+  expect(informe.errors()).toEqual([])
+})
+
+test('the add button starts a line with the fields that are left', () => {
+  const {container, informe, view} = mountForm({a: '1', b: input({description: 'The other one'})}, {addLabel: 'Add field'})
+  container.querySelector<HTMLElement>('.informe-add')!.click()
+  expect([...document.querySelectorAll('.informe-schema-typeahead--visible .informe-schema-typeahead-key')].map((key) => key.textContent)).toEqual(['b'])
+  press(view, 'Enter')
+  expect(shown(informe)).toEqual(['active a="1"', 'active b=""'])
+  informe.setOptions({readOnly: true})
+  expect(container.querySelector<HTMLElement>('.informe-add')!.hidden).toBe(true)
+})
+
+test('a value typed for a widget is text until the caret leaves', () => {
+  const {container, informe, view} = mountForm({on: checkbox(), b: '2'})
+  view.focus()
+  placeCaret(view, 0, 0)
+  press(view, 'Enter')
+  placeCaret(view, 0)
+  for (const character of 'on: false') type(view, character)
+  expect(container.querySelector('.informe-checkbox')).toBeNull()
+  expect(informe.get('on')).toBe(false)
+  placeCaret(view, 1)
+  expect(container.querySelector('.informe-checkbox')).not.toBeNull()
+  expect(shown(informe)).toEqual(['active on=false', 'active b="2"'])
 })

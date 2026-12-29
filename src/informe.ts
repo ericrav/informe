@@ -30,7 +30,6 @@ import {
   type InformeFieldMap,
   type InformeFieldValue,
   type InformeResolvedValue,
-  type NormalizedFields,
   type RawEntry,
   type SchemaDescriptor,
   type SchemaDescriptorMap,
@@ -47,13 +46,17 @@ export interface InformeOptions {
   ariaLabel?: string;
   /** Show the text and widgets, but allow no edits. */
   readOnly?: boolean;
-  /**
-   * Show every field, in order, with its label in place of its key. People edit
-   * the values, and can't add, remove, or rename entries. Set it at the start.
-   */
-  lockKeys?: boolean;
   /** Describes keys that no field describes, such as `{type: 'any'}`. Set it at the start. */
   unknown?: SchemaDescriptor;
+  /**
+   * The field for a key that no field describes, by the value it was loaded or
+   * pasted with. `inputFor` does this for any value. Set it at the start.
+   */
+  describeUnknown?: (key: string, value: InformeFieldValue) => SchemaDescriptor | undefined;
+  /** Why a key can't be used, or nothing when it can. The reason is an error on its line. Set it at the start. */
+  checkKey?: (key: string) => string | undefined;
+  /** Text of a button under the entries that adds one, such as "Add field". Set it at the start. */
+  addLabel?: string;
   /** Keep an undo history (the default). An editor inside a widget leaves it to the outer one. */
   history?: boolean;
 }
@@ -61,6 +64,33 @@ export interface InformeOptions {
 export interface SetValuesOptions {
   /** Also replace text that has an error. Without it, that text stays while the values are the last good ones. */
   reset?: boolean;
+}
+
+/**
+ * One line of the editor.
+ *
+ * - `active`: the value of its key.
+ * - `overridden`: a later line has the same key.
+ * - `disabled`: turned off, as a comment.
+ * - `unfinished`: a key with no colon, or a value with no key.
+ */
+export interface InformeLine {
+  id: string;
+  key: string;
+  /** Undefined when the text can't be read, or is blank for its type. */
+  value: InformeFieldValue | undefined;
+  text: string;
+  error?: string;
+  state: 'active' | 'overridden' | 'disabled' | 'unfinished';
+}
+
+/** A line to load. `value` is any value, `text` is raw text, and neither is a key with no colon. */
+export interface InformeLineInput {
+  id?: string;
+  key: string;
+  value?: InformeFieldValue;
+  text?: string;
+  disabled?: boolean;
 }
 
 /** The text that a stored value became. While the text is the same, so is the value. */
@@ -136,6 +166,8 @@ export class Informe<
   private sources = new Map<string, ValueSource>();
   /** Each entry's last value without an error, which is what a host has kept. */
   private accepted = new Map<string, InformeFieldValue | undefined>();
+  /** Fields that `describeUnknown` gave, by key. The mounted editor adds to it. */
+  private inferred: SchemaDescriptorMap = {};
 
   constructor(fields: TFields, options: InformeOptions = {}) {
     super();
@@ -144,7 +176,7 @@ export class Informe<
     this.stamper = new EntryStamper(options.idGenerator);
 
     this.options = { ...options };
-    this.entryList = this.stamper.stampEntries(this.startingEntries(normalized));
+    this.entryList = this.stamper.stampEntries(normalized.entries);
     this.fields = fields;
     this.schema = normalized.schema;
     this.renderPeer = options.renderPeer ?? defaultRenderPeer;
@@ -164,8 +196,11 @@ export class Informe<
       idGenerator: this.options.idGenerator,
       ariaLabel: this.options.ariaLabel,
       readOnly: this.options.readOnly,
-      lockKeys: this.options.lockKeys,
       unknown: this.options.unknown,
+      describeUnknown: this.options.describeUnknown,
+      inferred: this.inferred,
+      checkKey: this.options.checkKey,
+      addLabel: this.options.addLabel,
       history: this.options.history,
       resolveValue: (entry) => this.parseEntry(entry),
     });
@@ -264,7 +299,7 @@ export class Informe<
     next.fields = fields;
     next.schema = normalized.schema;
     next.editor?.setSchema(normalized.schema);
-    next.entryList = next.stamper.stampEntries(next.startingEntries(normalized));
+    next.entryList = next.stamper.stampEntries(normalized.entries);
     next.editor?.setEntries(next.entryList);
     next.acceptValues();
 
@@ -415,18 +450,14 @@ export class Informe<
 
     const previousEntries = this.currentEntries();
     const previousView = this.resolvedView(previousEntries);
-    this.entryList = this.options.lockKeys
-      ? previousEntries.map((entry) => (entry.key === key ? { ...entry, value: '' } : entry))
-      : previousEntries.filter((entry) => entry.key !== key);
+    this.entryList = previousEntries.filter((entry) => entry.key !== key);
     this.syncEntries(previousEntries, previousView);
   }
 
   clear(): void {
     const previousEntries = this.currentEntries();
     const previousView = this.resolvedView(previousEntries);
-    this.entryList = this.options.lockKeys
-      ? previousEntries.map((entry) => ({ ...entry, value: '' }))
-      : [];
+    this.entryList = [];
     this.syncEntries(previousEntries, previousView);
   }
 
@@ -435,7 +466,7 @@ export class Informe<
     const previousView = this.resolvedView(previousEntries);
     const normalized = normalizeInformeFields(this.fields);
 
-    this.entryList = this.stamper.stampEntries(this.startingEntries(normalized));
+    this.entryList = this.stamper.stampEntries(normalized.entries);
     this.schema = normalized.schema;
     this.editor?.setSchema(normalized.schema);
     this.syncEntries(previousEntries, previousView);
@@ -496,7 +527,6 @@ export class Informe<
     values: Readonly<Record<string, unknown>>,
     { reset = false }: SetValuesOptions = {},
   ): void {
-    const locked = this.options.lockKeys === true;
     const current = this.currentEntries();
     const lastByKey = new Map(
       current.filter((entry) => !entry.disabled).map((entry) => [entry.key, entry]),
@@ -504,11 +534,11 @@ export class Informe<
     const next = new Map<string, Entry>();
     const loaded: string[] = [];
 
-    for (const key of new Set([...(locked ? lastByKey.keys() : []), ...Object.keys(values)])) {
+    for (const key of Object.keys(values)) {
       const value = values[key] as InformeFieldValue | undefined;
       const entry = lastByKey.get(key);
 
-      if (value === undefined && !locked) {
+      if (value === undefined) {
         continue;
       }
 
@@ -517,6 +547,7 @@ export class Informe<
         continue;
       }
 
+      this.inferField(key, value);
       const text = this.format(key, value);
       loaded.push(key);
       next.set(key, {
@@ -524,17 +555,18 @@ export class Informe<
         order: entry?.order,
         key,
         value: text,
-        ...(text === '' && !locked ? { hasSeparator: true } : {}),
+        ...(text === '' ? { hasSeparator: true } : {}),
       });
     }
 
     // Lines that stand for no value stay: ones that are off, and keys still being typed.
-    const kept = reset || locked
+    const isEmpty = current.length === 1 && !current[0].key && isUnfinished(current[0]);
+    const kept = reset || isEmpty
       ? []
       : current.filter((entry) => entry.disabled || isUnfinished(entry));
     const isKept = new Set(kept);
-    const added = [...next].filter(([key]) => reset || locked || !lastByKey.has(key));
-    const entries = reset || locked
+    const added = [...next].filter(([key]) => reset || !lastByKey.has(key));
+    const entries = reset
       ? [...next.values()]
       : [
           ...current.flatMap((entry) => {
@@ -551,7 +583,7 @@ export class Informe<
     // An entry's order may no longer fit its place, so a new list gets new ones.
     const keepsOrder = entries.length === current.length && added.length === 0;
     this.entryList = this.stamper.stampEntries(
-      locked || keepsOrder ? entries : entries.map((entry) => ({ ...entry, order: undefined })),
+      keepsOrder ? entries : entries.map((entry) => ({ ...entry, order: undefined })),
     );
 
     for (const entry of this.entryList) {
@@ -573,6 +605,84 @@ export class Informe<
     this.acceptValues();
   }
 
+  /** Every line that isn't blank, in order, with what it means. */
+  lines(): InformeLine[] {
+    const entries = this.currentEntries();
+    const lastByKey = new Map<string, string>();
+
+    for (const entry of entries) {
+      if (entry.key && !entry.disabled && !isUnfinished(entry)) {
+        lastByKey.set(entry.key, entry.id);
+      }
+    }
+
+    const errors = new Map(this.errors().map(({ id, message }) => [id, message]));
+
+    return entries.flatMap((entry): InformeLine[] => {
+      if (!entry.key && entry.value === '' && !entry.hasSeparator) {
+        return [];
+      }
+
+      const state = entry.disabled
+        ? 'disabled'
+        : !entry.key || isUnfinished(entry)
+          ? 'unfinished'
+          : lastByKey.get(entry.key) === entry.id ? 'active' : 'overridden';
+      const parsed = isUnfinished(entry) ? undefined : this.parseEntry(entry);
+      const error = errors.get(entry.id) ?? parsed?.error;
+
+      return [{
+        id: entry.id,
+        key: entry.key,
+        value: parsed?.value,
+        text: entry.value,
+        ...(error ? { error } : {}),
+        state,
+      }];
+    });
+  }
+
+  /**
+   * Load whole lines from outside, with the ones that are off or overridden.
+   * Like `setValues`, this is not an edit. It replaces everything, and an
+   * untouched value comes back exactly as it was given.
+   */
+  setLines(lines: readonly InformeLineInput[]): void {
+    for (const { key, value } of lines) {
+      if (value !== undefined) {
+        this.inferField(key, value);
+      }
+    }
+
+    this.entryList = this.stamper.stampEntries(
+      lines.map(({ id, key, value, text, disabled }): Entry => {
+        const written = value === undefined ? text ?? '' : this.format(key, value);
+
+        return {
+          id,
+          key,
+          value: written,
+          ...(written === '' && (value !== undefined || text !== undefined)
+            ? { hasSeparator: true }
+            : {}),
+          ...(disabled ? { disabled } : {}),
+        };
+      }),
+    );
+
+    for (const [index, entry] of this.entryList.entries()) {
+      const { value } = lines[index];
+
+      if (value !== undefined) {
+        this.sources.set(entry.id as string, { text: entry.value, value });
+      }
+    }
+
+    this.editor?.setEntries(this.entryList, { emitInput: false });
+    this.editor?.redraw();
+    this.acceptValues();
+  }
+
   /** Entries that can't be used as they are, such as text in a number field. */
   errors(): EntryError[] {
     if (this.editor) {
@@ -580,7 +690,7 @@ export class Informe<
     }
 
     return this.entryList.flatMap((entry) => {
-      const { error } = this.parseEntry(entry);
+      const error = this.options.checkKey?.(entry.key) ?? this.parseEntry(entry).error;
 
       return error && !entry.disabled
         ? [{ id: entry.id ?? '', key: entry.key, text: entry.value, message: error }]
@@ -668,7 +778,25 @@ export class Informe<
   }
 
   private descriptorFor(key: string): SchemaDescriptor | undefined {
-    return Object.hasOwn(this.schema, key) ? this.schema[key] : this.options.unknown;
+    for (const fields of [this.schema, this.inferred]) {
+      if (Object.hasOwn(fields, key)) {
+        return fields[key];
+      }
+    }
+
+    return this.options.unknown;
+  }
+
+  private inferField(key: string, value: InformeFieldValue): void {
+    if (Object.hasOwn(this.schema, key) || Object.hasOwn(this.inferred, key)) {
+      return;
+    }
+
+    const descriptor = this.options.describeUnknown?.(key, value);
+
+    if (descriptor) {
+      this.inferred[key] = descriptor;
+    }
   }
 
   private format(key: string, value: unknown): string {
@@ -696,17 +824,6 @@ export class Informe<
         this.accepted.set(entry.id, value);
       }
     }
-  }
-
-  /** With locked keys, each field has an entry, blank or not. */
-  private startingEntries({ entries, schema }: NormalizedFields): Entry[] {
-    if (!this.options.lockKeys) {
-      return entries;
-    }
-
-    const values = new Map(entries.map((entry) => [entry.key, entry.value]));
-
-    return Object.keys(schema).map((key) => ({ key, value: values.get(key) ?? '' }));
   }
 
   private hasEnabledEntry(key: string): boolean {

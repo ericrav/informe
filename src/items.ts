@@ -181,6 +181,7 @@ const itemsWidget: InputWidget = (ctx) => {
     );
     const editor = new Informe(fields, {
       unknown: { type: 'any' },
+      describeUnknown: (_key, pasted) => inputFor(pasted),
       history: false,
       readOnly: isReadOnly,
       ariaLabel: `${ctx.label}, ${itemLabel} ${index + 1}`,

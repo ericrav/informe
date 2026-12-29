@@ -76,6 +76,8 @@ export type {
   InformeSelectionEvent,
   InformeSelectionEventListener,
   InformeOptions,
+  InformeLine,
+  InformeLineInput,
   SetValuesOptions,
 } from './informe';
 export type { ChangeRecord } from './changes';

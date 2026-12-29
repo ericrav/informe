@@ -27,8 +27,7 @@
   --informe-active-bg: rgba(59, 130, 246, 0.08);
   --informe-error-color: #cf222e;
   --informe-marker-color: #bf8700;
-  --informe-label-width: 8rem;
-  --informe-row-padding: 5px 10px;
+  --informe-row-padding: 1px 8px;
 }
 
 .informe-entry-editor {
@@ -64,16 +63,14 @@
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  padding: 1px 8px;
+  padding: var(--informe-row-padding);
+  border-top: 1px solid var(--informe-divider-color);
+  cursor: text;
   transition: background-color 0.12s ease;
 }
 
 .informe-entry:first-child {
-  padding-top: 4px;
-}
-
-.informe-entry:last-child {
-  padding-bottom: 4px;
+  border-top: 0;
 }
 
 .informe-entry-toggle-wrapper {
@@ -178,15 +175,25 @@
   background: var(--informe-active-bg);
 }
 
-.informe-entry--disabled,
-.informe-entry--overridden {
-  opacity: 0.45;
-  text-decoration: none;
+/* A line that is off reads as a comment, as in the text that a copy gives. */
+.informe-entry--disabled .informe-entry-content {
+  color: var(--informe-text-secondary);
+  font-style: italic;
 }
 
-.informe-entry--disabled .informe-entry-content {
+.informe-entry--disabled .informe-entry-content::before {
+  content: '// ';
+}
+
+.informe-entry--disabled
+  :is(.informe-entry-key, .informe-entry-value, .informe-entry-key--unknown) {
+  color: inherit;
+}
+
+/* A later line has the same key, so this one has no effect. */
+.informe-entry--overridden .informe-entry-content {
   text-decoration: line-through;
-  text-decoration-color: var(--informe-text-secondary);
+  opacity: 0.55;
 }
 
 .informe-entry--disabled .informe-entry-toggle {
@@ -539,72 +546,54 @@
   padding-left: 17px;
 }
 
-/* Locked entries: a label, then the value ----------------------------------- */
+/* Notes and markers next to the text. `>` throughout: a widget may hold another editor. */
 
-.informe-entry--locked {
-  gap: 0 12px;
-  padding: var(--informe-row-padding);
-  border-top: 1px solid var(--informe-divider-color);
-  cursor: text;
-}
-
-.informe-entry--locked:first-child {
-  padding: var(--informe-row-padding);
-  border-top: 0;
-}
-
-.informe-entry--locked:last-child {
-  padding: var(--informe-row-padding);
-}
-
-/* `>` throughout: a widget may hold another editor, with entries of its own. */
-.informe-entry--locked > .informe-entry-toggle-wrapper > .informe-entry-toggle {
-  display: none;
-}
-
-.informe-entry--locked:not(.informe-entry--has-gutter-item)
-  > .informe-entry-toggle-wrapper,
 .informe-item .informe-entry-toggle-wrapper {
   display: none;
 }
 
-.informe-entry-label {
-  display: flex;
-  flex: 0 0 var(--informe-label-width);
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--informe-text-secondary);
-  font-family: var(--informe-font-family);
-  cursor: default;
-  user-select: none;
-}
-
-.informe-entry-label-text {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.informe-entry--locked .informe-entry-widget {
-  margin-right: 6px;
-}
-
-.informe-entry--locked > .informe-entry-content {
-  color: var(--informe-value-color);
-  font-family: var(--informe-font-family);
-}
-
-.informe-entry--json > .informe-entry-content,
 .informe-entry--json > .informe-entry-content > .informe-entry-value {
   font-family: var(--informe-font-mono);
 }
 
-.informe-entry--blank > .informe-entry-content::before {
-  float: left;
-  height: 0;
+.informe-entry-separator-gap[data-placeholder]::after {
   color: var(--informe-placeholder-color);
+  font-family: var(--informe-font-family);
   content: attr(data-placeholder);
   pointer-events: none;
+}
+
+.informe-entry-note {
+  flex: none;
+  margin-left: 8px;
+  color: var(--informe-text-secondary);
+  font-family: var(--informe-font-family);
+  font-size: 11px;
+  user-select: none;
+}
+
+.informe-add {
+  display: block;
+  width: 100%;
+  padding: var(--informe-row-padding);
+  border: 0;
+  border-top: 1px solid var(--informe-border-color);
+  background: transparent;
+  color: var(--informe-key-color);
+  font-family: var(--informe-font-family);
+  font-size: var(--informe-font-size);
+  font-weight: inherit;
+  line-height: var(--informe-line-height);
+  text-align: left;
+  cursor: pointer;
+}
+
+.informe-add:hover {
+  background: var(--informe-bg-secondary);
+}
+
+.informe-add[hidden] {
+  display: none;
 }
 
 .informe-entry-markers {
@@ -617,7 +606,7 @@
   display: none;
 }
 
-.informe-entry:not(.informe-entry--locked) > .informe-entry-markers {
+.informe-entry > .informe-entry-markers {
   align-self: center;
   margin-right: 6px;
 }
@@ -638,10 +627,6 @@
   user-select: none;
 }
 
-.informe-entry--locked > .informe-entry-error {
-  padding-left: calc(var(--informe-label-width) + 12px);
-}
-
 .informe-item .informe-entry-error {
   padding-left: 0;
 }
@@ -654,18 +639,8 @@
 
 /* Widgets in place of the text ---------------------------------------------- */
 
-.informe-entry-value--replaced,
-.informe-entry--replaced.informe-entry--locked > .informe-entry-content > .ProseMirror-trailingBreak,
-.informe-entry--replaced.informe-entry--locked > .informe-entry-content > .ProseMirror-separator {
+.informe-entry-value--replaced {
   display: none;
-}
-
-.informe-entry--replaced.informe-entry--locked {
-  cursor: default;
-}
-
-.informe-entry--replaced > .informe-entry-content {
-  white-space: normal;
 }
 
 .informe-entry-content :is(button, input, select, textarea) {
@@ -698,7 +673,7 @@
 .informe-select,
 .informe-choices-add {
   max-width: 100%;
-  padding: 2px 4px;
+  padding: 0 4px;
   border: 1px solid var(--informe-border-color);
   border-radius: var(--informe-radius);
   background: var(--informe-bg-primary);
@@ -707,8 +682,19 @@
   font-size: inherit;
 }
 
+.informe-entry-content > .ProseMirror-widget {
+  text-indent: 0;
+}
+
+/* Beside the key. The key fills the hanging indent, which leaves the content's own width. */
+.informe-choices,
+.informe-items {
+  width: calc(100% - 4px);
+  vertical-align: top;
+}
+
 .informe-choices {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
@@ -759,12 +745,18 @@
   color: var(--informe-text-primary);
 }
 
-.informe-items,
+.informe-items {
+  display: inline-flex;
+}
+
 .informe-items-list {
   display: flex;
+}
+
+.informe-items,
+.informe-items-list {
   flex-direction: column;
   gap: 6px;
-  text-indent: 0;
 }
 
 .informe-items-list:empty,
