@@ -130,22 +130,62 @@ that can't be read is `undefined`, never a guess.
 
 `inputFor(value)` picks a field by the value, for data without a schema.
 
-## Forms with fixed keys
+## Lines and plain text
 
-`lockKeys` shows every field in order, with its label in place of its key.
-People edit the values, and can't add, remove, or rename entries. `Enter` and
-`Tab` go to the next field. In a `multiline` or `json` field, `Enter` adds a
-line; `Shift+Enter` adds one in any text field.
+The whole form is one editable area. Select, copy, cut, and paste lines or all
+of it, within an editor, between editors, or through any text field.
+
+- A line can be turned off with `Cmd+/` (`Ctrl+/`), as a comment. With several
+  lines selected, it toggles all of them. Typing `//` in front of a line also
+  turns it off.
+- When two lines have the same key, the last one that is on wins. The earlier
+  one is struck through and marked `overridden`.
+
+Copied text has one line per entry:
+
+```
+title: Weekend forecast
+// title: An earlier title
+published: 2026-03-14
+code: "0123.50"
+summary: "First line\nSecond line"
+tags: ["local"]
+limit:
+"odd: key": 1
+```
+
+- `// ` in front of a line means that it is off. Only the start of a line
+  counts, so `title: // draft` is text.
+- The value starts after the first colon and one space. More colons are part of
+  the value.
+- A value in double quotes is a JSON string. Copies use quotes for text that
+  would otherwise change: text with line breaks, blank text, text with spaces
+  at its ends, and text that looks like a number, `true`, `null`, or JSON.
+- Nothing after the colon is a blank value, which is `null` for an `any` field.
+- Lists and objects are JSON. A copy puts them on one line, and a paste also
+  reads them over several.
+- A key is in quotes when it has a colon or starts with `//` or a quote.
+
+A paste makes lines when every line looks like `key: value`. Other text goes
+into the value at the caret.
+
+`informe.lines()` returns every line with its `key`, `value`, `text`, and
+`state`: `active`, `overridden`, `disabled`, or `unfinished` for a key with no
+colon yet. `informe.setLines(lines)` loads them.
+
+## Editing stored values
 
 ```ts
 const form = new Informe(
   {
-    title: input({ label: 'Title', maxLength: 60 }),
-    summary: input({ label: 'Summary', multiline: true, placeholder: 'A sentence' }),
+    title: input({ label: 'Title', description: 'Shown on the front page' }),
     published: date({ label: 'Published' }),
-    limit: inputFor(record.limit, { label: 'Limit', placeholder: 'Not set' }),
   },
-  { lockKeys: true, ariaLabel: 'Story' },
+  {
+    ariaLabel: 'Story',
+    addLabel: '+ Add field',
+    checkKey: (key) => (key in known ? undefined : `There is no field named ${key}`),
+  },
 );
 
 form.setValues(record);
@@ -155,13 +195,19 @@ form.addEventListener('input', () => {
 });
 ```
 
-- `setValues(values)` loads values from outside. It fires no events and is not
-  an undo step. Text that already means the same value is left alone, so you can
-  pass back each change without reformatting what someone is typing. A value
-  that nobody edits comes back exactly as given, whatever its type.
-- `setValues(values, {reset: true})` also drops text that has an error.
+- `setValues(values)` and `setLines(lines)` load from outside. They fire no
+  events and are not undo steps. A value that nobody edits comes back exactly
+  as given, whatever its type. `setValues` leaves text alone when it already
+  means the same value, so you can pass back each change without reformatting
+  what someone is typing.
+- `unknown` describes keys that have no field, and `describeUnknown(key, value)`
+  picks a field for a key that is loaded or pasted, by its value. `inputFor`
+  does that for any value.
+- `checkKey(key)` returns why a key can't be used. It shows as an error.
+- `addLabel` adds a button that starts a line and lists the fields not in use.
+- `note` on a field is a short text after its value.
 - `setMarkers({title: [{name: 'edited', label: 'Edited'}]})` puts a named dot
-  next to a field. Style it by `.informe-marker[data-marker='edited']`.
+  next to a line. Style it by `.informe-marker[data-marker='edited']`.
 - `setOptions({readOnly: true})` stops all edits, including those from widgets.
 
 ## Widgets
@@ -230,8 +276,7 @@ Set these on the container, or on a class passed as `className`:
 `--informe-text-primary`, `--informe-text-secondary`,
 `--informe-placeholder-color`, `--informe-key-color`, `--informe-value-color`,
 `--informe-focus-ring`, `--informe-focus-color`, `--informe-active-bg`,
-`--informe-error-color`, `--informe-marker-color`, `--informe-label-width`, and
-`--informe-row-padding`.
+`--informe-error-color`, `--informe-marker-color`, and `--informe-row-padding`.
 
 ## Lower-level editor
 
