@@ -581,9 +581,8 @@
 }
 
 .informe-entry-label-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .informe-entry--locked .informe-entry-widget {

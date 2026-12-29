@@ -1760,7 +1760,9 @@ class SchemaKeyTypeaheadView {
     }
 
     if (event.key === 'Escape') {
+      // The list takes this one. The page may use the next Escape for something else.
       event.preventDefault();
+      event.stopPropagation();
       this.dismissedSignature = this.active.signature;
       this.active = undefined;
       this.hide();
@@ -2482,7 +2484,9 @@ class SchemaValueTypeaheadView {
     }
 
     if (event.key === 'Escape') {
+      // The list takes this one. The page may use the next Escape for something else.
       event.preventDefault();
+      event.stopPropagation();
       this.restoreSession();
       return true;
     }
@@ -3380,7 +3384,6 @@ function createEntryNodeView(
 
     drawnDetails = signature;
     labelText.textContent = details?.label ?? '';
-    labelText.title = details?.label ?? '';
     markers.replaceChildren(...renderMarkers(details?.markers ?? []));
 
     if (details?.error) {
