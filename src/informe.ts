@@ -2,8 +2,11 @@ import {
   EntryEditor,
   type EntryEditorInputEvent,
   type EntryEditorSelectionEvent,
+  type EntryError,
   type EntrySelectionSnapshot,
+  type InformeMarker,
 } from './editor';
+import { formatValue, parseValue, valuesEqual, type ParsedValue } from './value';
 import {
   buildPeerStack,
   defaultRenderPeer,
@@ -27,7 +30,9 @@ import {
   type InformeFieldMap,
   type InformeFieldValue,
   type InformeResolvedValue,
+  type NormalizedFields,
   type RawEntry,
+  type SchemaDescriptor,
   type SchemaDescriptorMap,
 } from './input';
 
@@ -38,6 +43,30 @@ export interface InformeOptions {
   renderPeer?: PeerRenderer;
   /** Avatars shown per entry before collapsing the rest into a +N chip. */
   maxPeersPerEntry?: number;
+  /** The editor's accessible name. */
+  ariaLabel?: string;
+  /** Show the text and widgets, but allow no edits. */
+  readOnly?: boolean;
+  /**
+   * Show every field, in order, with its label in place of its key. People edit
+   * the values, and can't add, remove, or rename entries. Set it at the start.
+   */
+  lockKeys?: boolean;
+  /** Describes keys that no field describes, such as `{type: 'any'}`. Set it at the start. */
+  unknown?: SchemaDescriptor;
+  /** Keep an undo history (the default). An editor inside a widget leaves it to the outer one. */
+  history?: boolean;
+}
+
+export interface SetValuesOptions {
+  /** Also replace text that has an error. Without it, that text stays while the values are the last good ones. */
+  reset?: boolean;
+}
+
+/** The text that a stored value became. While the text is the same, so is the value. */
+interface ValueSource {
+  text: string;
+  value: InformeFieldValue | undefined;
 }
 
 const DEFAULT_MAX_PEERS_PER_ENTRY = 3;
@@ -103,6 +132,10 @@ export class Informe<
   private editor: EntryEditor | undefined;
   private stamper: EntryStamper;
   private options: InformeOptions;
+  private markers: Record<string, readonly InformeMarker[]> = {};
+  private sources = new Map<string, ValueSource>();
+  /** Each entry's last value without an error, which is what a host has kept. */
+  private accepted = new Map<string, InformeFieldValue | undefined>();
 
   constructor(fields: TFields, options: InformeOptions = {}) {
     super();
@@ -110,17 +143,13 @@ export class Informe<
     const normalized = normalizeInformeFields(fields);
     this.stamper = new EntryStamper(options.idGenerator);
 
-    this.entryList = this.stamper.stampEntries(normalized.entries);
+    this.options = { ...options };
+    this.entryList = this.stamper.stampEntries(this.startingEntries(normalized));
     this.fields = fields;
     this.schema = normalized.schema;
     this.renderPeer = options.renderPeer ?? defaultRenderPeer;
     this.maxPeersPerEntry = options.maxPeersPerEntry ?? DEFAULT_MAX_PEERS_PER_ENTRY;
-    this.options = {
-      className: options.className,
-      idGenerator: options.idGenerator,
-      renderPeer: options.renderPeer,
-      maxPeersPerEntry: options.maxPeersPerEntry,
-    };
+    this.acceptValues();
   }
 
   mount(container: HTMLElement): this {
@@ -133,7 +162,14 @@ export class Informe<
       schema: this.schema,
       className: this.options.className,
       idGenerator: this.options.idGenerator,
+      ariaLabel: this.options.ariaLabel,
+      readOnly: this.options.readOnly,
+      lockKeys: this.options.lockKeys,
+      unknown: this.options.unknown,
+      history: this.options.history,
+      resolveValue: (entry) => this.parseEntry(entry),
     });
+    this.editor.setMarkers(this.markers);
     this.editor.setGutterContents(this.presenceElements);
     this.editor.addEventListener('input', (event) => {
       this.handleEditorInput(event);
@@ -228,8 +264,9 @@ export class Informe<
     next.fields = fields;
     next.schema = normalized.schema;
     next.editor?.setSchema(normalized.schema);
-    next.entryList = next.stamper.stampEntries(normalized.entries);
+    next.entryList = next.stamper.stampEntries(next.startingEntries(normalized));
     next.editor?.setEntries(next.entryList);
+    next.acceptValues();
 
     return next;
   }
@@ -240,21 +277,12 @@ export class Informe<
       this.entryList = this.stamper.stampEntries(this.currentEntries());
     }
 
-    this.options = {
-      className: options.className ?? this.options.className,
-      idGenerator: 'idGenerator' in options
-        ? options.idGenerator
-        : this.options.idGenerator,
-      renderPeer: 'renderPeer' in options
-        ? options.renderPeer
-        : this.options.renderPeer,
-      maxPeersPerEntry: 'maxPeersPerEntry' in options
-        ? options.maxPeersPerEntry
-        : this.options.maxPeersPerEntry,
-    };
+    this.options = { ...this.options, ...options };
 
     this.editor?.setOptions({
-      idGenerator: this.options.idGenerator,
+      ...('idGenerator' in options ? { idGenerator: options.idGenerator } : {}),
+      ...('ariaLabel' in options ? { ariaLabel: options.ariaLabel } : {}),
+      ...('readOnly' in options ? { readOnly: options.readOnly === true } : {}),
     });
 
     if ('renderPeer' in options) {
@@ -296,7 +324,7 @@ export class Informe<
   get<TKey extends InformeFieldKey<TFields>>(
     key: TKey,
   ): InformeResolvedValue<TFields, TKey> | undefined;
-  get(key: string): string | undefined;
+  get(key: string): InformeFieldValue | undefined;
   get(key: string): InformeFieldValue | undefined {
     if (typeof key !== 'string') {
       throw new TypeError(`Failed to execute 'get' on 'Informe': 1 string argument required, but only ${typeof key} present.`);
@@ -308,7 +336,6 @@ export class Informe<
   getAll<TKey extends InformeFieldKey<TFields>>(
     key: TKey,
   ): Array<InformeResolvedValue<TFields, TKey> | undefined>;
-  getAll(key: string): string[];
   getAll(key: string): Array<InformeFieldValue | undefined> {
     if (typeof key !== 'string') {
       throw new TypeError(`Failed to execute 'getAll' on 'Informe': 1 string argument required, but only ${typeof key} present.`);
@@ -349,14 +376,14 @@ export class Informe<
       const entry = entries[index];
 
       if (!entry.disabled && entry.key === key) {
-        entries[index] = { ...entry, value: String(value) };
+        entries[index] = { ...entry, value: this.format(key, value) };
         this.entryList = entries;
         this.syncEntries(previousEntries, previousView);
         return this;
       }
     }
 
-    entries.push({ key, value: String(value) });
+    entries.push({ key, value: this.format(key, value) });
     this.entryList = entries;
     this.syncEntries(previousEntries, previousView);
     return this;
@@ -376,7 +403,7 @@ export class Informe<
     const previousView = this.resolvedView(previousEntries);
     this.entryList = [
       ...previousEntries,
-      { key, value: String(value) },
+      { key, value: this.format(key, value) },
     ];
     this.syncEntries(previousEntries, previousView);
   }
@@ -388,14 +415,18 @@ export class Informe<
 
     const previousEntries = this.currentEntries();
     const previousView = this.resolvedView(previousEntries);
-    this.entryList = previousEntries.filter((entry) => entry.key !== key);
+    this.entryList = this.options.lockKeys
+      ? previousEntries.map((entry) => (entry.key === key ? { ...entry, value: '' } : entry))
+      : previousEntries.filter((entry) => entry.key !== key);
     this.syncEntries(previousEntries, previousView);
   }
 
   clear(): void {
     const previousEntries = this.currentEntries();
     const previousView = this.resolvedView(previousEntries);
-    this.entryList = [];
+    this.entryList = this.options.lockKeys
+      ? previousEntries.map((entry) => ({ ...entry, value: '' }))
+      : [];
     this.syncEntries(previousEntries, previousView);
   }
 
@@ -404,7 +435,7 @@ export class Informe<
     const previousView = this.resolvedView(previousEntries);
     const normalized = normalizeInformeFields(this.fields);
 
-    this.entryList = this.stamper.stampEntries(normalized.entries);
+    this.entryList = this.stamper.stampEntries(this.startingEntries(normalized));
     this.schema = normalized.schema;
     this.editor?.setSchema(normalized.schema);
     this.syncEntries(previousEntries, previousView);
@@ -450,6 +481,117 @@ export class Informe<
     const previousView = this.resolvedView(previousEntries);
     this.entryList = this.stamper.stampEntries(entries);
     this.syncEntries(previousEntries, previousView);
+  }
+
+  /**
+   * Load values from outside, such as a stored record. This is not an edit: it
+   * fires no events and undo doesn't return to what was there before.
+   *
+   * Call it as often as you like with the values that `change` gave you. Text
+   * that already means the same value is left as it is, so nobody's typing is
+   * reformatted. A value that no one edits comes back exactly as it was given,
+   * even when it is not of its field's type.
+   */
+  setValues(
+    values: Readonly<Record<string, unknown>>,
+    { reset = false }: SetValuesOptions = {},
+  ): void {
+    const locked = this.options.lockKeys === true;
+    const current = this.currentEntries();
+    const lastByKey = new Map(
+      current.filter((entry) => !entry.disabled).map((entry) => [entry.key, entry]),
+    );
+    const next = new Map<string, Entry>();
+    const loaded: string[] = [];
+
+    for (const key of new Set([...(locked ? lastByKey.keys() : []), ...Object.keys(values)])) {
+      const value = values[key] as InformeFieldValue | undefined;
+      const entry = lastByKey.get(key);
+
+      if (value === undefined && !locked) {
+        continue;
+      }
+
+      if (entry && this.holdsValue(entry, value, reset)) {
+        next.set(key, entry);
+        continue;
+      }
+
+      const text = this.format(key, value);
+      loaded.push(key);
+      next.set(key, {
+        id: entry?.id,
+        order: entry?.order,
+        key,
+        value: text,
+        ...(text === '' && !locked ? { hasSeparator: true } : {}),
+      });
+    }
+
+    // Lines that stand for no value stay: ones that are off, and keys still being typed.
+    const kept = reset || locked
+      ? []
+      : current.filter((entry) => entry.disabled || isUnfinished(entry));
+    const isKept = new Set(kept);
+    const added = [...next].filter(([key]) => reset || locked || !lastByKey.has(key));
+    const entries = reset || locked
+      ? [...next.values()]
+      : [
+          ...current.flatMap((entry) => {
+            if (isKept.has(entry)) {
+              return [entry];
+            }
+
+            const replacement = lastByKey.get(entry.key) === entry ? next.get(entry.key) : undefined;
+            return replacement ? [replacement] : [];
+          }),
+          ...added.map(([, entry]) => entry),
+        ];
+
+    // An entry's order may no longer fit its place, so a new list gets new ones.
+    const keepsOrder = entries.length === current.length && added.length === 0;
+    this.entryList = this.stamper.stampEntries(
+      locked || keepsOrder ? entries : entries.map((entry) => ({ ...entry, order: undefined })),
+    );
+
+    for (const entry of this.entryList) {
+      if (loaded.includes(entry.key) && !entry.disabled) {
+        this.sources.set(entry.id as string, {
+          text: entry.value,
+          value: values[entry.key] as InformeFieldValue | undefined,
+        });
+      }
+    }
+
+    this.editor?.setEntries(this.entryList, { emitInput: false });
+
+    // The text may be the same while its value is not, as with "5" and 5.
+    if (loaded.length > 0) {
+      this.editor?.redraw();
+    }
+
+    this.acceptValues();
+  }
+
+  /** Entries that can't be used as they are, such as text in a number field. */
+  errors(): EntryError[] {
+    if (this.editor) {
+      return this.editor.getErrors();
+    }
+
+    return this.entryList.flatMap((entry) => {
+      const { error } = this.parseEntry(entry);
+
+      return error && !entry.disabled
+        ? [{ id: entry.id ?? '', key: entry.key, text: entry.value, message: error }]
+        : [];
+    });
+  }
+
+  /** Dots next to fields, such as "edited", by key. */
+  setMarkers(markers: Record<string, readonly InformeMarker[]>): void {
+    this.markers = markers;
+    this.editor?.setMarkers(markers);
   }
 
   destroy(): void {
@@ -514,22 +656,57 @@ export class Informe<
   }
 
   private resolveEntryValue(entry: Entry): InformeFieldValue | undefined {
-    const descriptor = this.schema[entry.key];
-    const type = descriptor?.type;
+    return this.parseEntry(entry).value;
+  }
 
-    if (type === 'number') {
-      const trimmed = entry.value.trim();
+  private parseEntry(entry: Entry): ParsedValue {
+    const source = entry.id ? this.sources.get(entry.id) : undefined;
 
-      if (!trimmed) {
-        return undefined;
+    return source?.text === entry.value
+      ? { value: source.value }
+      : parseValue(entry.value, this.descriptorFor(entry.key));
+  }
+
+  private descriptorFor(key: string): SchemaDescriptor | undefined {
+    return Object.hasOwn(this.schema, key) ? this.schema[key] : this.options.unknown;
+  }
+
+  private format(key: string, value: unknown): string {
+    return formatValue(value, this.descriptorFor(key));
+  }
+
+  /** Whether an entry already stands for a value, so its text can stay. */
+  private holdsValue(
+    entry: RawEntry,
+    value: InformeFieldValue | undefined,
+    reset: boolean,
+  ): boolean {
+    const parsed = this.parseEntry(entry);
+
+    return parsed.error
+      ? !reset && valuesEqual(this.accepted.get(entry.id), value)
+      : valuesEqual(parsed.value, value);
+  }
+
+  private acceptValues(): void {
+    for (const entry of this.currentEntries()) {
+      const { value, error } = this.parseEntry(entry);
+
+      if (!error) {
+        this.accepted.set(entry.id, value);
       }
+    }
+  }
 
-      const number = Number(trimmed);
-
-      return Number.isFinite(number) ? number : undefined;
+  /** With locked keys, each field has an entry, blank or not. */
+  private startingEntries({ entries, schema }: NormalizedFields): Entry[] {
+    if (!this.options.lockKeys) {
+      return entries;
     }
 
-    return entry.value;
+    const values = new Map(entries.map((entry) => [entry.key, entry.value]));
+
+    return Object.keys(schema).map((key) => ({ key, value: values.get(key) ?? '' }));
   }
 
   private hasEnabledEntry(key: string): boolean {
@@ -609,6 +786,7 @@ export class Informe<
       return;
     }
 
+    this.acceptValues();
     this.dispatchInput(changes);
 
     if (resolvedViewDiffers(previousView, this.resolvedView())) {
@@ -643,6 +821,11 @@ export class Informe<
       this.resolveLastEnabled(key, entries),
     ]));
   }
+}
+
+/** A key with no separator yet. */
+function isUnfinished(entry: Entry): boolean {
+  return entry.value === '' && !entry.hasSeparator;
 }
 
 function previousEntriesFromChanges(
