@@ -9,6 +9,7 @@ import {
   inputFor,
   items,
   widgetInput,
+  type InformeFieldValue,
   type InputWidgetContext,
 } from 'informe';
 import { createRoot } from 'react-dom/client';
@@ -45,7 +46,7 @@ const saved: Record<string, unknown> = {
 
 const form = new Informe(
   {
-    title: input({ label: 'Title', maxLength: 60 }),
+    title: input({ label: 'Title', description: 'Up to 60 characters', maxLength: 60 }),
     summary: input({ label: 'Summary', multiline: true, placeholder: 'A sentence or two' }),
     published: date({ label: 'Published' }),
     accent: color({ label: 'Accent color' }),
@@ -74,7 +75,13 @@ const form = new Informe(
     points: items({ label: 'Points', itemLabel: 'point' }),
     settings: inputFor(saved.settings, { label: 'Settings' }),
   },
-  { lockKeys: true, ariaLabel: 'Story', className: 'demo-form' },
+  {
+    ariaLabel: 'Story',
+    className: 'demo-form',
+    addLabel: '+ Add field',
+    unknown: { type: 'any' },
+    describeUnknown: (_key, value) => inputFor(value),
+  },
 );
 
 const output = document.querySelector<HTMLPreElement>('#form-output')!;
@@ -87,17 +94,23 @@ function render(): void {
   form.setMarkers(
     Object.fromEntries(edited.map((key) => [key, [{ name: 'edited', label: 'Edited' }]])),
   );
-  output.textContent = JSON.stringify({ values, errors: form.errors() }, null, 2);
+  output.textContent = JSON.stringify({ values, lines: form.lines() }, null, 2);
 }
 
-form.setValues(saved);
+const start = [
+  { key: 'title', value: 'An earlier title' },
+  ...Object.entries(saved).map(([key, value]) => ({ key, value: value as InformeFieldValue })),
+  { key: 'zoom', value: 9, disabled: true },
+];
+
+form.setLines(start);
 form.mount(document.querySelector<HTMLElement>('#form')!);
 form.addEventListener('input', render);
 render();
 Object.assign(window, { form });
 
 document.querySelector('#form-discard')?.addEventListener('click', () => {
-  form.setValues(saved, { reset: true });
+  form.setLines(start);
   render();
 });
 document.querySelector<HTMLInputElement>('#form-read-only')?.addEventListener('change', (event) => {
