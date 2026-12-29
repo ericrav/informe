@@ -466,8 +466,7 @@ function hasTooltipContent(descriptor: SchemaDescriptor): boolean {
     descriptor.minLength != null ||
     descriptor.maxLength != null ||
     descriptor.pattern != null ||
-    descriptor.default != null ||
-    descriptor.placeholder != null,
+    descriptor.default != null,
   );
 }
 
@@ -953,6 +952,7 @@ interface EntryDetails {
 }
 
 const NO_MARKERS: readonly InformeMarker[] = [];
+const MAX_INDENT = 18;
 
 /** Later entries win, so earlier enabled ones with the same key have no effect. */
 function overriddenOffsets(doc: ProseMirrorNode): Set<number> {
@@ -1023,7 +1023,8 @@ function buildDecorations(
     }
 
     if (hasValue) {
-      attrs.style = `--informe-entry-continuation-indent: ${valueStart + 1}ch;`;
+      // A long key would leave little room beside it, so what follows goes under it instead.
+      attrs.style = `--informe-entry-continuation-indent: ${Math.min(valueStart + 1, MAX_INDENT)}ch;`;
     }
 
     decorations.push(
@@ -3312,7 +3313,7 @@ function createEntryNodeView(
   note.className = 'informe-entry-note';
   note.contentEditable = 'false';
 
-  dom.append(toggleWrapper, markers, contentDOM);
+  dom.append(toggleWrapper, contentDOM, markers);
 
   let drawnDetails: string | undefined;
 
@@ -3490,10 +3491,6 @@ function buildSchemaDetailNodes(descriptor: SchemaDescriptor): HTMLElement[] {
 
   if (descriptor.default != null) {
     constraints.push(`default: ${JSON.stringify(descriptor.default)}`);
-  }
-
-  if (descriptor.placeholder != null) {
-    constraints.push(`placeholder: "${descriptor.placeholder}"`);
   }
 
   if (constraints.length > 0) {

@@ -59,6 +59,13 @@
   box-shadow: var(--informe-focus-ring);
 }
 
+/* Resets such as `img { display: block }` would give a blank value a second line. */
+.informe-entry-editor img.ProseMirror-separator {
+  display: inline !important;
+  margin: 0 !important;
+  border: 0 !important;
+}
+
 .informe-entry {
   display: flex;
   align-items: baseline;
@@ -608,7 +615,7 @@
 
 .informe-entry > .informe-entry-markers {
   align-self: center;
-  margin-right: 6px;
+  margin-left: 8px;
 }
 
 .informe-marker {
